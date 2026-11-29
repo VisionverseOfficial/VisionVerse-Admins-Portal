@@ -440,6 +440,8 @@
       if (!portalData) return;
 
       const user = getCurrentUser();
+      // Runs after the page below has been drawn.
+      queueMicrotask(() => chatLifecycle(getCurrentUser()));
       if (!user) {
         app.innerHTML = renderLoginView() + renderModal();
         lucide.createIcons();
@@ -605,6 +607,7 @@
           title: 'MAIN',
           items: [
             { id: 'dashboard', label: 'Dashboard', icon: 'layout-dashboard', visible: true },
+            { id: 'chat', label: 'Team Chat', icon: 'message-circle', visible: true },
             { id: 'announcements', label: 'Information Centre', icon: 'megaphone', visible: true },
             { id: 'meetings', label: 'Meeting Schedule', icon: 'calendar', visible: true, badge: ceo ? 'CEO' : null },
             { id: 'attendance', label: 'Meeting Attendance', icon: 'user-check', visible: true }
@@ -793,6 +796,7 @@
     function renderTabContent(user) {
       switch (uiState.activeTab) {
         case 'dashboard': return renderDashboard(user);
+        case 'chat': return renderChat();
         case 'announcements': return renderInfoCentre(user);
         case 'meetings': return renderMeetings(user);
         case 'attendance': return renderAttendance(user);
@@ -1843,6 +1847,624 @@
     }
 
     // =========================================================================
+    // TEAM CHAT
+    // =========================================================================
+    const CHAT_LOCAL_KEY = 'vv_chat_local_v1';
+    const CHAT_EMOJIS = ['👍', '❤️', '😂', '🎉', '👀', '✅'];
+    const CHAT_PAGE = 100;
+    const CHAT_MAX_LEN = 4000;
+    const CHAT_DEFAULT_CHANNELS = [
+      { id: 'ch_general', name: 'general', type: 'channel', members: [], announceOnly: false },
+      { id: 'ch_announcements', name: 'announcements', type: 'channel', members: [], announceOnly: true },
+      { id: 'ch_random', name: 'random', type: 'channel', members: [], announceOnly: false }
+    ];
+
+    function newChatState(userId = null) {
+      return {
+        userId, ready: false, remote: false, channels: [], messages: new Map(), reads: new Map(),
+        activeId: 'ch_general', drafts: {}, replyTo: null, editingId: null, search: '', showPinned: false,
+        pickerFor: null, creating: false, mobileOpen: false, online: new Set(), typing: new Map(),
+        hasOlder: new Set(), sending: false, live: null, poll: null, lastTypingSent: 0
+      };
+    }
+    let chat = newChatState();
+
+    const fromChannelRow = r => ({ id: r.id, name: r.name, type: r.type, members: r.members || [], announceOnly: Boolean(r.announce_only), createdBy: r.created_by });
+    const toChannelRow = c => ({ id: c.id, name: c.name, type: c.type, members: c.members, announce_only: c.announceOnly, created_by: c.createdBy || null });
+    const fromMsgRow = r => ({
+      id: r.id, channelId: r.channel_id, senderId: r.sender_id, content: r.content || '', replyTo: r.reply_to,
+      fileUrl: r.file_url, fileName: r.file_name, fileType: r.file_type, reactions: r.reactions || {},
+      pinned: Boolean(r.pinned), deleted: Boolean(r.deleted), editedAt: r.edited_at, createdAt: r.created_at
+    });
+    const toMsgRow = m => ({
+      id: m.id, channel_id: m.channelId, sender_id: m.senderId, content: m.content, reply_to: m.replyTo || null,
+      file_url: m.fileUrl || null, file_name: m.fileName || null, file_type: m.fileType || null
+    });
+
+    const chatUser = id => portalData.users.find(u => u.id === id);
+    const chatName = id => chatUser(id)?.name || 'Former member';
+    const canSeeChannel = c => c.type === 'channel' || c.members.includes(chat.userId);
+    const getChannel = id => chat.channels.find(c => c.id === id);
+    const canModerate = () => { const u = getCurrentUser(); return Boolean(u && (isCEO(u) || u.permissions?.manageSystem)); };
+    const canPostIn = c => {
+      const u = getCurrentUser();
+      return !c.announceOnly || isCEO(u) || Boolean(u?.permissions?.manageAnnouncements);
+    };
+
+    function channelTitle(c) {
+      if (c.type !== 'dm') return c.name;
+      return chatName(c.members.find(id => id !== chat.userId) || chat.userId);
+    }
+
+    function channelMessages(id) {
+      return [...chat.messages.values()]
+        .filter(m => m.channelId === id)
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    }
+
+    function unreadCount(id) {
+      const since = new Date(chat.reads.get(chat.userId + '|' + id) || 0);
+      return channelMessages(id).filter(m => !m.deleted && m.senderId !== chat.userId && new Date(m.createdAt) > since).length;
+    }
+
+    function totalUnread() {
+      return chat.channels.filter(canSeeChannel).reduce((n, c) => n + unreadCount(c.id), 0);
+    }
+
+    // ---------- storage ----------
+    function saveLocalChat() {
+      if (chat.remote) return;
+      try {
+        localStorage.setItem(CHAT_LOCAL_KEY, JSON.stringify({
+          channels: chat.channels, messages: [...chat.messages.values()], reads: [...chat.reads]
+        }));
+      } catch (e) { showToast('Browser storage is full. Chat could not be saved.', 'error'); }
+    }
+
+    function loadLocalChat() {
+      let data = null;
+      try { data = JSON.parse(localStorage.getItem(CHAT_LOCAL_KEY)); } catch (e) { console.warn('Chat cache read error:', e); }
+      chat.channels = data?.channels?.length ? data.channels : CHAT_DEFAULT_CHANNELS.map(c => ({ ...c }));
+      chat.messages = new Map((data?.messages || []).map(m => [m.id, m]));
+      chat.reads = new Map(data?.reads || []);
+    }
+
+    function chatError(label, error) {
+      console.error('Chat ' + label + ':', error);
+      showToast('Chat ' + label + ' failed: ' + (error?.message || 'network error'), 'error');
+    }
+
+    function ingestMessage(m, notify) {
+      const isNew = !chat.messages.has(m.id);
+      chat.messages.set(m.id, m);
+      if (!isNew || !notify || m.senderId === chat.userId || m.deleted) return;
+      const c = getChannel(m.channelId);
+      if (!c || !canSeeChannel(c)) return;
+      if (uiState.activeTab === 'chat' && chat.activeId === c.id && !document.hidden) return;
+      const me = getCurrentUser();
+      const mentioned = mentionsUser(m.content, me);
+      if (c.type === 'dm' || mentioned) {
+        showToast(`${chatName(m.senderId)} ${mentioned ? 'mentioned you' : 'sent you a message'}`, 'info');
+      }
+    }
+
+    function mentionsUser(text, user) {
+      if (!user) return false;
+      return (text.toLowerCase().match(/@[a-z0-9_]+/g) || []).some(t => t === '@' + user.username.toLowerCase() || t === '@everyone');
+    }
+
+    async function syncChat(notify = true) {
+      if (!chat.remote) return;
+      const session = chat;
+      const ch = await supabase.from('vv_chat_channels').select('*');
+      if (ch.error || session !== chat) return;
+      chat.channels = ch.data.map(fromChannelRow);
+      const ids = chat.channels.filter(canSeeChannel).map(c => c.id);
+      const [msgs, active, reads] = await Promise.all([
+        supabase.from('vv_chat_messages').select('*').in('channel_id', ids).order('created_at', { ascending: false }).limit(500),
+        supabase.from('vv_chat_messages').select('*').eq('channel_id', chat.activeId).order('created_at', { ascending: false }).limit(CHAT_PAGE),
+        supabase.from('vv_chat_reads').select('*').in('channel_id', ids)
+      ]);
+      if (session !== chat) return;
+      (reads.data || []).forEach(r => mergeRead(r.user_id, r.channel_id, r.last_read_at));
+      [...(msgs.data || []), ...(active.data || [])].forEach(r => ingestMessage(fromMsgRow(r), notify));
+      if (active.data?.length === CHAT_PAGE) chat.hasOlder.add(chat.activeId);
+      refreshChat();
+    }
+
+    function mergeRead(userId, channelId, at) {
+      const key = userId + '|' + channelId;
+      if (!chat.reads.has(key) || new Date(at) > new Date(chat.reads.get(key))) chat.reads.set(key, at);
+    }
+
+    async function startChat(userId) {
+      chat = newChatState(userId);
+      const session = chat;
+      if (supabase && supabaseOnline) {
+        const probe = await supabase.from('vv_chat_channels').select('id').limit(1);
+        if (session !== chat) return;
+        chat.remote = !probe.error;
+        if (probe.error) console.warn('Chat tables unavailable, using local mode:', probe.error.message);
+      }
+      if (chat.remote) {
+        const { error } = await supabase.from('vv_chat_channels')
+          .upsert(CHAT_DEFAULT_CHANNELS.map(toChannelRow), { onConflict: 'id', ignoreDuplicates: true });
+        if (error) chatError('setup', error);
+        await syncChat(false);
+        if (session !== chat) return;
+        connectLive();
+        // Fallback in case Realtime is disabled or the socket drops.
+        chat.poll = setInterval(() => syncChat().catch(e => console.warn('Chat poll:', e)), 8000);
+      } else {
+        loadLocalChat();
+      }
+      chat.ready = true;
+      refreshChat();
+    }
+
+    function stopChat() {
+      if (chat.poll) clearInterval(chat.poll);
+      if (chat.live && supabase) supabase.removeChannel(chat.live);
+      chat = newChatState();
+    }
+
+    function connectLive() {
+      const session = chat;
+      const live = supabase.channel('vv-chat-live', { config: { presence: { key: chat.userId } } });
+      live
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'vv_chat_messages' }, p => {
+          if (session !== chat || !p.new?.id) return;
+          const m = fromMsgRow(p.new);
+          if (!getChannel(m.channelId)) { syncChat(); return; }
+          if (!canSeeChannel(getChannel(m.channelId))) return;
+          chat.typing.delete(m.channelId + '|' + m.senderId);
+          ingestMessage(m, true);
+          refreshChat();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'vv_chat_reads' }, p => {
+          if (session !== chat || !p.new?.user_id) return;
+          mergeRead(p.new.user_id, p.new.channel_id, p.new.last_read_at);
+          refreshChat();
+        })
+        .on('presence', { event: 'sync' }, () => {
+          if (session !== chat) return;
+          chat.online = new Set(Object.keys(live.presenceState()));
+          refreshChat();
+        })
+        .on('broadcast', { event: 'typing' }, ({ payload }) => {
+          if (session !== chat || payload.userId === chat.userId) return;
+          chat.typing.set(payload.channelId + '|' + payload.userId, Date.now() + 3000);
+          paintTyping();
+          setTimeout(paintTyping, 3100);
+        })
+        .subscribe(status => { if (status === 'SUBSCRIBED') live.track({ at: Date.now() }); });
+      chat.live = live;
+    }
+
+    // Called after every portal render.
+    function chatLifecycle(user) {
+      if (!user || user.mustChangePassword) { if (chat.userId) stopChat(); return; }
+      if (chat.userId !== user.id) { if (chat.userId) stopChat(); startChat(user.id).catch(e => chatError('startup', e)); }
+      refreshChat();
+    }
+
+    // ---------- actions ----------
+    async function markRead(id) {
+      const latest = channelMessages(id).at(-1);
+      if (!latest || unreadCount(id) === 0) return;
+      mergeRead(chat.userId, id, latest.createdAt);
+      if (!chat.remote) { saveLocalChat(); return; }
+      const { error } = await supabase.from('vv_chat_reads').upsert(
+        { user_id: chat.userId, channel_id: id, last_read_at: latest.createdAt }, { onConflict: 'user_id,channel_id' });
+      if (error) console.warn('Chat read receipt:', error.message);
+    }
+
+    async function sendMessage(file) {
+      const c = getChannel(chat.activeId);
+      if (!c || !canPostIn(c) || chat.sending) return;
+      const session = chat;
+      const channelId = c.id;
+      const text = (chat.drafts[channelId] || '').trim();
+      if (!text && !file) return;
+      if (text.length > CHAT_MAX_LEN) { showToast(`Message is too long (max ${CHAT_MAX_LEN} characters).`, 'error'); return; }
+
+      if (chat.editingId && !file) {
+        const m = chat.messages.get(chat.editingId);
+        if (m && await updateMessage(m, { content: text, editedAt: new Date().toISOString() })) {
+          chat.editingId = null; chat.drafts[channelId] = ''; refreshChat();
+        }
+        return;
+      }
+
+      const msg = {
+        id: 'msg_' + crypto.randomUUID(), channelId, senderId: chat.userId, content: text,
+        replyTo: chat.replyTo, reactions: {}, pinned: false, deleted: false, createdAt: new Date().toISOString()
+      };
+      chat.sending = true;
+      try {
+        if (file) {
+          if (!chat.remote) { showToast('File sharing needs the Supabase chat tables.', 'warning'); return; }
+          if (file.size > 10 * 1024 * 1024) { showToast('File is too large (max 10 MB).', 'error'); return; }
+          showToast('Uploading file...', 'info');
+          const path = 'chat/' + crypto.randomUUID() + '_' + file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+          const { error } = await supabase.storage.from('vv-documents').upload(path, file, { contentType: file.type || undefined });
+          if (error) { chatError('upload', error); return; }
+          msg.fileUrl = supabase.storage.from('vv-documents').getPublicUrl(path).data.publicUrl;
+          msg.fileName = file.name;
+          msg.fileType = file.type;
+        }
+        if (chat.remote) {
+          const { data, error } = await supabase.from('vv_chat_messages').insert(toMsgRow(msg)).select().single();
+          if (error) { chatError('send', error); return; }
+          msg.createdAt = data.created_at;
+        }
+        if (session !== chat) return;
+        chat.messages.set(msg.id, msg);
+        // Keep anything typed while the message was sending.
+        if ((chat.drafts[channelId] || '').trim() === text) chat.drafts[channelId] = '';
+        chat.replyTo = null;
+        saveLocalChat();
+        refreshChat(true);
+      } catch (e) {
+        chatError('send', e);
+      } finally {
+        session.sending = false;
+      }
+    }
+
+    async function updateMessage(m, changes) {
+      const next = { ...m, ...changes };
+      if (chat.remote) {
+        const columns = { content: 'content', editedAt: 'edited_at', pinned: 'pinned', deleted: 'deleted', fileUrl: 'file_url', fileName: 'file_name', fileType: 'file_type', reactions: 'reactions' };
+        const row = Object.fromEntries(Object.entries(changes).map(([k, v]) => [columns[k], v]));
+        const { error } = await supabase.from('vv_chat_messages').update(row).eq('id', m.id);
+        if (error) { chatError('update', error); return false; }
+      }
+      chat.messages.set(m.id, next);
+      saveLocalChat();
+      refreshChat();
+      return true;
+    }
+
+    async function toggleReaction(id, emoji) {
+      const m = chat.messages.get(id);
+      if (!m || m.deleted) return;
+      chat.pickerFor = null;
+      if (chat.remote) {
+        // Done inside the database so two people reacting at once do not overwrite each other.
+        const { data, error } = await supabase.rpc('vv_chat_toggle_reaction', { p_message_id: id, p_user_id: chat.userId, p_emoji: emoji });
+        if (error) { chatError('reaction', error); return; }
+        chat.messages.set(id, { ...chat.messages.get(id), reactions: data || {} });
+        refreshChat();
+        return;
+      }
+      const users = new Set(m.reactions[emoji] || []);
+      users.has(chat.userId) ? users.delete(chat.userId) : users.add(chat.userId);
+      const reactions = { ...m.reactions, [emoji]: [...users] };
+      if (!users.size) delete reactions[emoji];
+      await updateMessage(m, { reactions });
+    }
+
+    async function createConversation(channel) {
+      if (chat.remote) {
+        const { error } = await supabase.from('vv_chat_channels')
+          .upsert(toChannelRow(channel), { onConflict: 'id', ignoreDuplicates: true });
+        if (error) { chatError('create', error); return; }
+      }
+      if (!getChannel(channel.id)) chat.channels.push(channel);
+      chat.creating = false;
+      saveLocalChat();
+      openConversation(channel.id);
+    }
+
+    function openConversation(id) {
+      Object.assign(chat, { activeId: id, replyTo: null, editingId: null, search: '', showPinned: false, pickerFor: null, creating: false, mobileOpen: true });
+      refreshChat(true);
+      if (chat.remote) syncChat(false);
+    }
+
+    function openDirectMessage(otherId) {
+      const members = [chat.userId, otherId].sort();
+      const id = 'dm_' + members.join('__');
+      if (getChannel(id)) openConversation(id);
+      else createConversation({ id, name: 'dm', type: 'dm', members, announceOnly: false, createdBy: chat.userId });
+    }
+
+    async function loadOlder() {
+      const id = chat.activeId;
+      const oldest = channelMessages(id)[0];
+      if (!oldest) return;
+      const { data, error } = await supabase.from('vv_chat_messages').select('*').eq('channel_id', id)
+        .lt('created_at', oldest.createdAt).order('created_at', { ascending: false }).limit(CHAT_PAGE);
+      if (error) { chatError('history', error); return; }
+      data.forEach(r => chat.messages.set(r.id, fromMsgRow(r)));
+      if (data.length < CHAT_PAGE) chat.hasOlder.delete(id);
+      refreshChat();
+    }
+
+    // ---------- rendering ----------
+    function renderChat() {
+      return `<div id="vv-chat-root" class="h-[calc(100vh-6rem)] sm:h-[calc(100vh-7rem)] lg:h-[calc(100vh-8rem)] min-h-[420px] flex bg-[#0B1120] border border-slate-800 rounded-2xl overflow-hidden">
+        <div class="m-auto text-xs text-slate-400">Loading chat...</div></div>`;
+    }
+
+    function formatMessageText(text) {
+      // Split before escaping so links and mentions never inject markup.
+      return text.split(/(https?:\/\/[^\s<>"']+|@[a-zA-Z0-9_]+)/g).map((part, i) => {
+        const safe = escapeHtml(part);
+        if (i % 2 === 0) return safe;
+        if (part.startsWith('http')) return `<a href="${safe}" target="_blank" rel="noopener noreferrer" class="text-cyan-400 underline break-all">${safe}</a>`;
+        const name = part.slice(1).toLowerCase();
+        const known = name === 'everyone' || portalData.users.some(u => u.username.toLowerCase() === name);
+        return known ? `<span class="px-1 rounded bg-orange-500/20 text-orange-300 font-semibold">${safe}</span>` : safe;
+      }).join('');
+    }
+
+    const chatPreview = m => !m ? 'Message unavailable' : m.deleted ? 'Message deleted' : (m.content || m.fileName || 'Attachment').slice(0, 80);
+
+    function renderConversationItem(c) {
+      const unread = unreadCount(c.id);
+      const other = c.type === 'dm' ? c.members.find(id => id !== chat.userId) : null;
+      const icon = c.type === 'channel' ? (c.announceOnly ? '📢' : '#') : c.type === 'group' ? '👥' : '';
+      return `<button data-c="open" data-id="${escapeHtml(c.id)}" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-left ${chat.activeId === c.id ? 'bg-orange-500/15 text-white' : 'text-slate-400 hover:bg-slate-900 hover:text-white'}">
+        ${other ? `<span class="w-2 h-2 rounded-full ${chat.online.has(other) ? 'bg-emerald-500' : 'bg-slate-700'}"></span>` : `<span class="w-4 text-center">${icon}</span>`}
+        <span class="flex-1 truncate ${unread ? 'font-bold text-white' : ''}">${escapeHtml(channelTitle(c))}</span>
+        ${unread ? `<span class="px-1.5 rounded-full bg-red-500 text-white text-[10px] font-bold">${unread > 99 ? '99+' : unread}</span>` : ''}
+      </button>`;
+    }
+
+    function renderSidebarList() {
+      const visible = chat.channels.filter(canSeeChannel);
+      const heading = t => `<div class="px-2.5 pt-3 pb-1 text-[10px] font-bold tracking-[0.2em] text-slate-500 uppercase">${t}</div>`;
+      const people = portalData.users.filter(u => u.id !== chat.userId && u.status === 'Active');
+      const dmFor = id => visible.find(c => c.type === 'dm' && c.members.includes(id));
+      return heading('Channels') + visible.filter(c => c.type === 'channel').map(renderConversationItem).join('')
+        + heading('Groups') + visible.filter(c => c.type === 'group').map(renderConversationItem).join('')
+        + `<button data-c="new-group" class="w-full px-2.5 py-2 text-left text-xs text-cyan-400 hover:underline">+ New group</button>`
+        + heading('Direct messages') + people.map(u => dmFor(u.id) ? renderConversationItem(dmFor(u.id)) :
+          `<button data-c="dm" data-id="${escapeHtml(u.id)}" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-left text-slate-400 hover:bg-slate-900 hover:text-white">
+            <span class="w-2 h-2 rounded-full ${chat.online.has(u.id) ? 'bg-emerald-500' : 'bg-slate-700'}"></span><span class="truncate">${escapeHtml(u.name)}</span></button>`).join('');
+    }
+
+    function renderMessage(m, c, prev) {
+      const mine = m.senderId === chat.userId;
+      const day = new Date(m.createdAt).toDateString();
+      const divider = !prev || new Date(prev.createdAt).toDateString() !== day
+        ? `<div class="text-center text-[10px] text-slate-500 py-2">${formatDate(m.createdAt)}</div>` : '';
+      const btn = (act, label) => `<button data-c="${act}" data-id="${escapeHtml(m.id)}" class="text-[11px] text-slate-500 hover:text-orange-400">${label}</button>`;
+      const quoted = m.replyTo ? chat.messages.get(m.replyTo) : null;
+      const isImage = /^image\/(png|jpe?g|gif|webp)$/.test(m.fileType || '');
+      const url = /^https:\/\//.test(m.fileUrl || '') ? escapeHtml(m.fileUrl) : '';
+      const seenBy = mine && channelMessages(c.id).at(-1)?.id === m.id
+        ? [...chat.reads].filter(([k, at]) => k.endsWith('|' + c.id) && !k.startsWith(chat.userId + '|') && new Date(at) >= new Date(m.createdAt)).map(([k]) => chatName(k.split('|')[0])) : [];
+      const reactions = Object.entries(m.reactions || {}).filter(([, ids]) => ids.length).map(([emoji, ids]) =>
+        `<button data-c="react" data-id="${escapeHtml(m.id)}" data-emoji="${escapeHtml(emoji)}" title="${escapeHtml(ids.map(chatName).join(', '))}" class="px-2 py-0.5 rounded-full text-[11px] border ${ids.includes(chat.userId) ? 'border-orange-500/60 bg-orange-500/15' : 'border-slate-700 bg-slate-900'}">${escapeHtml(emoji)} ${ids.length}</button>`).join('');
+      return `${divider}
+        <div class="flex gap-2.5 px-2 py-1.5 rounded-xl hover:bg-slate-900/60 ${!m.deleted && !mine && mentionsUser(m.content, getCurrentUser()) ? 'border-l-2 border-orange-500 bg-orange-500/5' : ''}">
+          <div class="w-8 h-8 shrink-0 rounded-lg bg-gradient-to-br ${mine ? 'from-orange-500 to-red-600' : 'from-cyan-500 to-blue-600'} flex items-center justify-center text-white text-xs font-bold">${escapeHtml(chatName(m.senderId).charAt(0).toUpperCase())}</div>
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-baseline gap-x-2">
+              <span class="text-xs font-semibold text-white">${escapeHtml(chatName(m.senderId))}</span>
+              <span class="text-[10px] text-slate-500">${new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${m.editedAt && !m.deleted ? ' (edited)' : ''}${m.pinned ? ' 📌' : ''}</span>
+            </div>
+            ${m.replyTo ? `<div class="mt-1 pl-2 border-l-2 border-slate-600 text-[11px] text-slate-400 truncate">${escapeHtml(quoted ? chatName(quoted.senderId) + ': ' : '')}${escapeHtml(chatPreview(quoted))}</div>` : ''}
+            ${m.deleted ? `<div class="text-xs italic text-slate-500">Message deleted</div>` : `
+              ${m.content ? `<div class="text-sm text-slate-200 whitespace-pre-wrap break-words">${formatMessageText(m.content)}</div>` : ''}
+              ${url ? (isImage ? `<a href="${url}" target="_blank" rel="noopener noreferrer"><img src="${url}" alt="${escapeHtml(m.fileName)}" class="mt-1 max-h-56 max-w-full rounded-lg border border-slate-800"></a>`
+                : `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mt-1 inline-block px-3 py-2 rounded-lg border border-slate-700 text-xs text-cyan-400">📎 ${escapeHtml(m.fileName)}</a>`) : ''}
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
+                ${reactions}
+                ${btn('picker', 'React')}
+                ${canPostIn(c) ? btn('reply', 'Reply') : ''}
+                ${c.type !== 'channel' || canModerate() ? btn('pin', m.pinned ? 'Unpin' : 'Pin') : ''}
+                ${mine && canPostIn(c) ? btn('edit', 'Edit') : ''}
+                ${mine || (c.type === 'channel' && canModerate()) ? btn('delete', 'Delete') : ''}
+              </div>
+              ${chat.pickerFor === m.id ? `<div class="flex gap-1 mt-1">${CHAT_EMOJIS.map(e => `<button data-c="react" data-id="${escapeHtml(m.id)}" data-emoji="${e}" class="w-8 h-8 rounded-lg bg-slate-900 border border-slate-700 hover:border-orange-500">${e}</button>`).join('')}</div>` : ''}
+            `}
+            ${seenBy.length ? `<div class="text-[10px] text-slate-500 mt-0.5">Seen by ${escapeHtml(seenBy.join(', '))}</div>` : ''}
+          </div>
+        </div>`;
+    }
+
+    function renderMessageList(c) {
+      const all = channelMessages(c.id);
+      const q = chat.search.trim().toLowerCase();
+      let list = all;
+      if (chat.showPinned) list = list.filter(m => m.pinned && !m.deleted);
+      if (q) list = list.filter(m => !m.deleted && (m.content + ' ' + (m.fileName || '')).toLowerCase().includes(q));
+      const older = chat.hasOlder.has(c.id) ? `<button data-c="older" class="block mx-auto text-[11px] text-cyan-400 hover:underline py-2">Load older messages</button>` : '';
+      if (!list.length) return older + `<div class="h-full flex items-center justify-center text-xs text-slate-500">${q ? 'No matches in loaded messages.' : chat.showPinned ? 'No pinned messages.' : 'No messages yet. Say hello.'}</div>`;
+      return older + list.map((m, i) => renderMessage(m, c, list[i - 1])).join('');
+    }
+
+    function mountChatFrame(root) {
+      root.innerHTML = `
+        <div id="vvc-side" class="w-full md:w-60 shrink-0 md:border-r border-slate-800 flex-col">
+          <div class="px-4 py-3 border-b border-slate-800 font-display font-bold text-white text-sm">Team Chat</div>
+          <div id="vvc-list" class="flex-1 overflow-y-auto px-2 pb-3"></div>
+        </div>
+        <div id="vvc-main" class="flex-1 min-w-0 flex-col">
+          <div id="vvc-head" class="px-3 py-2.5 border-b border-slate-800 flex flex-wrap items-center gap-2">
+            <button data-c="back" class="md:hidden text-slate-300 text-lg px-1" aria-label="Back to conversations">←</button>
+            <div class="flex-1 min-w-0"><div id="vvc-title" class="text-sm font-bold text-white truncate"></div><div id="vvc-sub" class="text-[11px] text-slate-500 truncate"></div></div>
+            <button data-c="pinned" id="vvc-pinned" class="text-xs px-2.5 py-1.5 rounded-lg border"></button>
+            <input id="vvc-search" type="search" placeholder="Search messages" class="w-full sm:w-44 bg-[#060913] border border-slate-800 focus:border-orange-500 rounded-lg px-3 py-1.5 text-xs text-white outline-none">
+          </div>
+          <div id="vvc-banner" class="hidden px-3 py-2 text-[11px] bg-orange-500/10 text-orange-300 border-b border-orange-500/30">Local mode: messages stay in this browser and are not sent to teammates. Run the chat setup SQL in Supabase to enable team chat.</div>
+          <div id="vvc-messages" class="flex-1 overflow-y-auto p-2"></div>
+          <div id="vvc-typing" class="h-4 px-4 text-[11px] text-slate-500"></div>
+          <div id="vvc-context" class="px-3 text-[11px] text-slate-400"></div>
+          <div id="vvc-composer" class="p-3 border-t border-slate-800 flex items-end gap-2">
+            <label id="vvc-attach" class="p-2.5 rounded-xl bg-slate-900 border border-slate-700 cursor-pointer text-sm" title="Attach file (max 10 MB)">📎<input id="vvc-file" type="file" class="hidden"></label>
+            <textarea id="vvc-input" rows="2" maxlength="${CHAT_MAX_LEN}" placeholder="Write a message. Use @username to mention." class="flex-1 min-w-0 resize-none bg-[#060913] border border-slate-800 focus:border-orange-500 rounded-xl px-3 py-2 text-sm text-white outline-none"></textarea>
+            <button data-c="send" class="vv-btn-primary text-white text-xs font-semibold px-4 py-3 rounded-xl">Send</button>
+          </div>
+          <div id="vvc-readonly" class="hidden p-4 border-t border-slate-800 text-center text-xs text-slate-500">Only people who manage announcements can post here.</div>
+        </div>
+        <div id="vvc-dialog"></div>`;
+      bindChatEvents(root);
+      root.dataset.mounted = '1';
+    }
+
+    function paintTyping() {
+      const el = document.getElementById('vvc-typing');
+      if (!el) return;
+      const names = [...chat.typing].filter(([k, until]) => k.startsWith(chat.activeId + '|') && until > Date.now()).map(([k]) => chatName(k.split('|')[1]));
+      el.textContent = names.length ? `${names.join(', ')} ${names.length > 1 ? 'are' : 'is'} typing...` : '';
+    }
+
+    function paintNavBadge() {
+      const n = totalUnread();
+      document.querySelectorAll('[data-nav="chat"]').forEach(btn => {
+        btn.classList.add('relative');
+        let badge = btn.querySelector('.vv-chat-badge');
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'vv-chat-badge absolute right-2 top-1 px-1.5 rounded-full bg-red-500 text-white text-[10px] font-bold';
+          btn.appendChild(badge);
+        }
+        badge.textContent = n > 99 ? '99+' : n;
+        badge.style.display = n ? '' : 'none';
+      });
+    }
+
+    // Updates only the chat area, so the message box keeps its text and focus.
+    function refreshChat(forceBottom = false) {
+      const root = document.getElementById('vv-chat-root');
+      if (!root || !chat.ready) { if (chat.ready) paintNavBadge(); return; }
+      const fresh = !root.dataset.mounted;
+      if (fresh) mountChatFrame(root);
+      const $ = id => root.querySelector('#' + id);
+      let c = getChannel(chat.activeId);
+      if (!c || !canSeeChannel(c)) { chat.activeId = 'ch_general'; c = getChannel(chat.activeId); }
+      if (!c) return;
+
+      const box = $('vvc-messages');
+      const switched = box.dataset.channel !== c.id;
+      const stick = forceBottom || fresh || switched || box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      const oldTop = box.scrollTop;
+      const wide = window.matchMedia('(min-width: 768px)').matches;
+      const showMain = wide || chat.mobileOpen;
+      if (showMain && !document.hidden && !chat.search && !chat.showPinned && stick) markRead(c.id);
+
+      $('vvc-side').className = `${chat.mobileOpen ? 'hidden' : 'flex'} md:flex w-full md:w-60 shrink-0 md:border-r border-slate-800 flex-col`;
+      $('vvc-main').className = `${chat.mobileOpen ? 'flex' : 'hidden'} md:flex flex-1 min-w-0 flex-col`;
+      $('vvc-list').innerHTML = renderSidebarList();
+      $('vvc-title').textContent = (c.type === 'channel' ? '# ' : '') + channelTitle(c);
+      const other = c.type === 'dm' ? c.members.find(id => id !== chat.userId) : null;
+      $('vvc-sub').textContent = c.type === 'group' ? c.members.map(chatName).join(', ')
+        : other ? (chat.online.has(other) ? 'Online' : chat.remote ? 'Offline' : '')
+        : c.announceOnly ? 'Company announcements' : 'Open to all staff';
+      const pins = channelMessages(c.id).filter(m => m.pinned && !m.deleted).length;
+      $('vvc-pinned').textContent = chat.showPinned ? 'Show all' : `📌 ${pins}`;
+      $('vvc-pinned').className = `text-xs px-2.5 py-1.5 rounded-lg border ${chat.showPinned ? 'border-orange-500 text-orange-300' : 'border-slate-700 text-slate-300'}`;
+      if ($('vvc-search').value !== chat.search) $('vvc-search').value = chat.search;
+      $('vvc-banner').classList.toggle('hidden', chat.remote);
+
+      // Skip identical redraws so polling does not reload images or break text selection.
+      const html = renderMessageList(c);
+      if (switched || box._html !== html) {
+        box.innerHTML = html;
+        box._html = html;
+        box.dataset.channel = c.id;
+        box.scrollTop = stick ? box.scrollHeight : oldTop;
+      }
+
+      const input = $('vvc-input');
+      const draft = chat.drafts[c.id] || '';
+      if (input.value !== draft) input.value = draft;
+      $('vvc-composer').classList.toggle('hidden', !canPostIn(c));
+      $('vvc-readonly').classList.toggle('hidden', canPostIn(c));
+      $('vvc-attach').classList.toggle('hidden', !chat.remote || Boolean(chat.editingId));
+      const target = chat.messages.get(chat.editingId || chat.replyTo);
+      $('vvc-context').innerHTML = target ? `<div class="flex items-center gap-2 py-1"><span class="flex-1 truncate">${chat.editingId ? 'Editing' : 'Replying to ' + escapeHtml(chatName(target.senderId))}: ${escapeHtml(chatPreview(target))}</span><button data-c="cancel" class="text-red-400">Cancel</button></div>` : '';
+
+      // Keep the group form intact while live updates arrive.
+      const dialog = $('vvc-dialog');
+      if (!chat.creating) dialog.innerHTML = '';
+      else if (!dialog.firstElementChild) dialog.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+          <div class="w-full max-w-sm bg-[#0B1120] border border-slate-800 rounded-2xl p-5 space-y-3">
+            <h2 class="font-display font-bold text-white">New group</h2>
+            <input id="vvc-group-name" maxlength="40" placeholder="Group name" class="w-full bg-[#060913] border border-slate-800 rounded-xl px-3 py-2 text-sm text-white outline-none">
+            <div class="max-h-48 overflow-y-auto space-y-1">${portalData.users.filter(u => u.id !== chat.userId && u.status === 'Active').map(u => `<label class="flex items-center gap-2 text-xs text-slate-300 py-1"><input type="checkbox" value="${escapeHtml(u.id)}"> ${escapeHtml(u.name)}</label>`).join('')}</div>
+            <div class="flex justify-end gap-2"><button data-c="close-group" class="px-4 py-2 rounded-xl border border-slate-700 text-xs text-slate-300">Cancel</button><button data-c="create-group" class="vv-btn-primary px-4 py-2 rounded-xl text-xs font-semibold text-white">Create group</button></div>
+          </div>
+        </div>`;
+      paintTyping();
+      paintNavBadge();
+    }
+
+    function bindChatEvents(root) {
+      root.addEventListener('click', e => {
+        const el = e.target.closest('[data-c]');
+        if (!el) return;
+        const { c: action, id, emoji } = el.dataset;
+        const m = id ? chat.messages.get(id) : null;
+        const input = root.querySelector('#vvc-input');
+        if (action === 'open') openConversation(id);
+        else if (action === 'dm') openDirectMessage(id);
+        else if (action === 'send') sendMessage();
+        else if (action === 'older') loadOlder();
+        else if (action === 'react') toggleReaction(id, emoji);
+        else if (action === 'delete' && m) {
+          if (confirm('Delete this message?')) {
+            if (chat.editingId === id) { chat.editingId = null; chat.drafts[m.channelId] = ''; }
+            updateMessage(m, { deleted: true, content: '', pinned: false, fileUrl: null, fileName: null, fileType: null, reactions: {} });
+          }
+        } else if (action === 'pin' && m) updateMessage(m, { pinned: !m.pinned });
+        else {
+          if (action === 'back') chat.mobileOpen = false;
+          if (action === 'pinned') chat.showPinned = !chat.showPinned;
+          if (action === 'picker') chat.pickerFor = chat.pickerFor === id ? null : id;
+          if (action === 'reply') {
+            if (chat.editingId) chat.drafts[chat.activeId] = '';
+            chat.replyTo = id; chat.editingId = null;
+          }
+          if (action === 'edit' && m) { chat.editingId = id; chat.replyTo = null; chat.drafts[m.channelId] = m.content; }
+          if (action === 'cancel') { if (chat.editingId) chat.drafts[chat.activeId] = ''; chat.editingId = chat.replyTo = null; }
+          if (action === 'new-group') chat.creating = true;
+          if (action === 'close-group') chat.creating = false;
+          if (action === 'create-group') {
+            const name = root.querySelector('#vvc-group-name').value.trim();
+            const picked = [...root.querySelectorAll('#vvc-dialog input[type="checkbox"]:checked')].map(x => x.value);
+            if (!name || !picked.length) { showToast('Enter a name and pick at least one member.', 'warning'); return; }
+            createConversation({ id: 'grp_' + crypto.randomUUID(), name, type: 'group', members: [chat.userId, ...picked], announceOnly: false, createdBy: chat.userId });
+            return;
+          }
+          refreshChat();
+          if (action === 'reply' || action === 'edit') input.focus();
+        }
+      });
+      root.addEventListener('input', e => {
+        if (e.target.id === 'vvc-input') {
+          chat.drafts[chat.activeId] = e.target.value;
+          if (chat.live && Date.now() - chat.lastTypingSent > 1500) {
+            chat.lastTypingSent = Date.now();
+            chat.live.send({ type: 'broadcast', event: 'typing', payload: { userId: chat.userId, channelId: chat.activeId } });
+          }
+        }
+        if (e.target.id === 'vvc-search') { chat.search = e.target.value; refreshChat(); }
+      });
+      root.addEventListener('keydown', e => {
+        if (e.target.id === 'vvc-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
+      });
+      root.addEventListener('change', e => {
+        if (e.target.id !== 'vvc-file') return;
+        const file = e.target.files[0];
+        e.target.value = '';
+        if (file) sendMessage(file);
+      });
+    }
+
+    // Keep open tabs in step while in local mode.
+    window.addEventListener('storage', e => {
+      if (e.key === CHAT_LOCAL_KEY && chat.ready && !chat.remote) { loadLocalChat(); refreshChat(); }
+    });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && chat.ready) refreshChat(); });
+
+    // =========================================================================
     // EVENT BINDINGS
     // =========================================================================
     function bindEvents() {
@@ -2066,14 +2688,14 @@
           if (btn) { btn.disabled = true; btn.textContent = 'Uploading...'; }
           const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
           const path = Date.now() + '_' + safeName;
-          const { error: upErr } = await supabase.storage.from('visionverse-docs').upload(path, file, { contentType: file.type || undefined });
+          const { error: upErr } = await supabase.storage.from('vv-documents').upload(path, file, { contentType: file.type || undefined });
           if (upErr) {
             console.error('Upload error:', upErr);
             showToast('Upload failed: ' + upErr.message, 'error');
             if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
             return;
           }
-          fileUrl = supabase.storage.from('visionverse-docs').getPublicUrl(path).data.publicUrl;
+          fileUrl = supabase.storage.from('vv-documents').getPublicUrl(path).data.publicUrl;
         }
         portalData.documents.unshift({
           id: 'doc_' + Date.now(),
