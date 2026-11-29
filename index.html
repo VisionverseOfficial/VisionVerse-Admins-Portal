@@ -330,24 +330,62 @@
       renderApp();
     }
 
-    async function savePortalState() {
+        async function savePortalState() {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(portalData));
       } catch (e) {
         console.warn('Local save warning:', e);
       }
 
-      if (supabase && supabaseOnline) {
+      if (!supabase || !supabaseOnline) return;
+
+      const jobs = [
+        ['vv_users', portalData.users.map(u => ({
+          id: u.id, username: u.username, full_name: u.name, position: u.position, role_level: u.level,
+          department: u.department, status: u.status, password_hash: u.passwordHash, must_change_password: u.mustChangePassword,
+          recovery_email: u.recoveryEmail || '', last_password_change: u.lastPasswordChange, permissions: u.permissions, created_at: u.createdAt
+        }))],
+        ['vv_meetings', portalData.meetings.map(m => ({
+          id: m.id, title: m.title, description: m.description || '', meeting_date: m.date,
+          start_time: m.startTime, end_time: m.endTime, location: m.location || '',
+          online_link: m.onlineLink || '', participants: m.participants || [], agenda: m.agenda || '', created_by: m.createdBy || ''
+        }))],
+        ['vv_attendance', portalData.attendance.map(a => ({
+          id: a.id, meeting_id: a.meetingId, user_id: a.userId, status: a.status,
+          recorded_by: a.recordedBy, recorded_at: a.recordedAt
+        }))],
+        ['vv_announcements', portalData.announcements.map(a => ({
+          id: a.id, title: a.title, category: a.category, content: a.content,
+          link_url: a.linkUrl || '', author_id: a.authorId, author_name: a.authorName, created_at: a.createdAt
+        }))],
+        ['vv_projects', portalData.projects.map(p => ({
+          id: p.id, title: p.title, description: p.description || '', director_id: p.directorId,
+          deadline: p.deadline, status: p.status, progress: p.progress || 0, created_at: p.createdAt
+        }))],
+        ['vv_tasks', portalData.tasks.map(t => ({
+          id: t.id, title: t.title, description: t.description || '', assignee_id: t.assigneeId,
+          priority: t.priority, deadline: t.deadline, status: t.status, created_at: t.createdAt
+        }))],
+        ['vv_documents', portalData.documents.map(d => ({
+          id: d.id, title: d.title, category: d.category, description: d.description || '',
+          file_url: d.url || '', created_at: d.createdAt
+        }))],
+        ['vv_audit_logs', portalData.auditLogs.slice(0, 50).map(l => ({
+          id: l.id, created_at: l.timestamp, actor: l.actor, category: l.category || 'System',
+          action: l.action, details: l.details
+        }))]
+      ];
+
+      for (const [table, rows] of jobs) {
+        if (rows.length === 0) continue;
         try {
-          const userRows = portalData.users.map(u => ({
-            id: u.id, username: u.username, full_name: u.name, position: u.position, role_level: u.level,
-            department: u.department, status: u.status, password_hash: u.passwordHash, must_change_password: u.mustChangePassword,
-            recovery_email: u.recoveryEmail || '', last_password_change: u.lastPasswordChange, permissions: u.permissions, created_at: u.createdAt
-          }));
-          const annRes = await supabase.from('vv_announcements').upsert(annRows, { onConflict: 'id' });
-if (annRes.error) { console.error('Announcement save error:', annRes.error); showToast('Save failed: ' + annRes.error.message, 'error'); }
+          const { error } = await supabase.from(table).upsert(rows, { onConflict: 'id' });
+          if (error) {
+            console.error('Save error on ' + table + ':', error);
+            showToast('Save failed (' + table + '): ' + error.message, 'error');
+          }
         } catch (e) {
-          console.warn('Supabase cloud save notice:', e);
+          console.error('Save exception on ' + table + ':', e);
         }
       }
     }
