@@ -344,7 +344,8 @@
             department: u.department, status: u.status, password_hash: u.passwordHash, must_change_password: u.mustChangePassword,
             recovery_email: u.recoveryEmail || '', last_password_change: u.lastPasswordChange, permissions: u.permissions, created_at: u.createdAt
           }));
-          await supabase.from('vv_users').upsert(userRows, { onConflict: 'id' });
+          const annRes = await supabase.from('vv_announcements').upsert(annRows, { onConflict: 'id' });
+if (annRes.error) { console.error('Announcement save error:', annRes.error); showToast('Save failed: ' + annRes.error.message, 'error'); }
         } catch (e) {
           console.warn('Supabase cloud save notice:', e);
         }
