@@ -1815,8 +1815,12 @@
               <option value="SOP">SOP</option>
             </select>
           </div>
-          <div><label class="block font-semibold uppercase text-slate-400 mb-1">URL (Optional)</label><input id="doc-url" type="url" class="w-full bg-[#060913] border border-slate-800 rounded-xl px-3.5 py-2.5 text-white"></div>
-          <button type="submit" class="w-full vv-btn-primary text-white font-semibold py-3 rounded-xl">Save</button>
+          <div>
+            <label class="block font-semibold uppercase text-slate-400 mb-1">Upload File <span class="normal-case font-normal text-slate-500">(PDF, Word, Excel, PowerPoint, images, max 10 MB)</span></label>
+            <input id="doc-file" type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.png,.jpg,.jpeg,.gif,.webp" class="w-full bg-[#060913] border border-slate-800 rounded-xl px-3 py-2 text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-cyan-500/20 file:text-cyan-300 file:px-3 file:py-1.5 file:cursor-pointer">
+          </div>
+          <div><label class="block font-semibold uppercase text-slate-400 mb-1">Or paste a URL (Optional)</label><input id="doc-url" type="url" class="w-full bg-[#060913] border border-slate-800 rounded-xl px-3.5 py-2.5 text-white"></div>
+          <button id="doc-submit" type="submit" class="w-full vv-btn-primary text-white font-semibold py-3 rounded-xl">Save</button>
         </form>
       `;
     }
@@ -2053,11 +2057,29 @@
       // Docs
       document.getElementById('doc-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
+        let fileUrl = document.getElementById('doc-url').value.trim();
+        const file = document.getElementById('doc-file')?.files?.[0];
+        if (file) {
+          if (!supabase) { showToast('Not connected to Supabase, cannot upload.', 'error'); return; }
+          if (file.size > 10 * 1024 * 1024) { showToast('File is too large (max 10 MB).', 'error'); return; }
+          const btn = document.getElementById('doc-submit');
+          if (btn) { btn.disabled = true; btn.textContent = 'Uploading...'; }
+          const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+          const path = Date.now() + '_' + safeName;
+          const { error: upErr } = await supabase.storage.from('vv-documents').upload(path, file, { contentType: file.type || undefined });
+          if (upErr) {
+            console.error('Upload error:', upErr);
+            showToast('Upload failed: ' + upErr.message, 'error');
+            if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
+            return;
+          }
+          fileUrl = supabase.storage.from('vv-documents').getPublicUrl(path).data.publicUrl;
+        }
         portalData.documents.unshift({
           id: 'doc_' + Date.now(),
           title: document.getElementById('doc-title').value.trim(),
           category: document.getElementById('doc-cat').value,
-          url: document.getElementById('doc-url').value.trim(),
+          url: fileUrl,
           createdAt: new Date().toISOString()
         });
         uiState.modal = null;
