@@ -2066,14 +2066,14 @@
           if (btn) { btn.disabled = true; btn.textContent = 'Uploading...'; }
           const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
           const path = Date.now() + '_' + safeName;
-          const { error: upErr } = await supabase.storage.from('vv-documents').upload(path, file, { contentType: file.type || undefined });
+          const { error: upErr } = await supabase.storage.from('visionverse-docs').upload(path, file, { contentType: file.type || undefined });
           if (upErr) {
             console.error('Upload error:', upErr);
             showToast('Upload failed: ' + upErr.message, 'error');
             if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
             return;
           }
-          fileUrl = supabase.storage.from('vv-documents').getPublicUrl(path).data.publicUrl;
+          fileUrl = supabase.storage.from('visionverse-docs').getPublicUrl(path).data.publicUrl;
         }
         portalData.documents.unshift({
           id: 'doc_' + Date.now(),
