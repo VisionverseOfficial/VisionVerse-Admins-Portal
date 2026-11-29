@@ -92,6 +92,47 @@
     ::-webkit-scrollbar-thumb:hover {
       background: #F97316;
     }
+    /* Login intro */
+    #vv-intro {
+      position: fixed; inset: 0; z-index: 100; padding: 24px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background: radial-gradient(circle at 50% 42%, #111a33 0%, #060913 65%);
+      cursor: pointer; transition: opacity 0.8s ease;
+    }
+    #vv-intro.vv-intro-out { opacity: 0; pointer-events: none; }
+    .vv-intro-logo {
+      width: min(220px, 55vw); height: auto;
+      opacity: 0; animation: vvLogoIn 1.6s cubic-bezier(0.2, 0.7, 0.2, 1) 0.2s forwards;
+    }
+    .vv-intro-text {
+      margin-top: 28px; text-align: center; max-width: 100%;
+      font-family: 'Poppins', sans-serif; font-weight: 600; text-transform: uppercase;
+      font-size: clamp(14px, 3.6vw, 26px); letter-spacing: 0.18em; line-height: 1.8; color: #F8FAFC;
+    }
+    .vv-intro-word { display: inline-block; white-space: nowrap; margin: 0 0.4em; }
+    .vv-intro-letter { display: inline-block; opacity: 0; animation: vvLetterIn 0.7s ease forwards; }
+    .vv-intro-line {
+      height: 2px; width: 0; margin-top: 18px;
+      background: linear-gradient(90deg, #F97316, #DC2626, #06B6D4);
+      animation: vvLineIn 1s ease 4s forwards;
+    }
+    #vv-intro-skip {
+      position: absolute; bottom: 24px; right: 24px; padding: 8px 16px; border-radius: 9999px;
+      border: 1px solid #334155; background: transparent; color: #94A3B8; font-size: 12px;
+    }
+    #vv-intro-skip:hover, #vv-intro-skip:focus-visible { color: #fff; border-color: #F97316; }
+    @keyframes vvLogoIn {
+      from { opacity: 0; transform: scale(0.75); filter: blur(10px); }
+      to { opacity: 1; transform: scale(1); filter: blur(0) drop-shadow(0 0 28px rgba(249, 115, 22, 0.45)); }
+    }
+    @keyframes vvLetterIn {
+      from { opacity: 0; transform: translateY(8px); filter: blur(4px); }
+      to { opacity: 1; transform: translateY(0); filter: blur(0); }
+    }
+    @keyframes vvLineIn { to { width: min(260px, 60vw); } }
+    @media (prefers-reduced-motion: reduce) {
+      .vv-intro-logo, .vv-intro-letter, .vv-intro-line { animation-duration: 0.01s; animation-delay: 0s !important; }
+    }
   </style>
 </head>
 <body class="vv-grid-bg min-h-screen antialiased selection:bg-orange-500 selection:text-white">
@@ -270,6 +311,75 @@
       };
     }
 
+    // =========================================================================
+    // USER ACCOUNTS (the database is the source of truth)
+    // =========================================================================
+    const USER_COLUMNS = {
+      id: 'id', username: 'username', name: 'full_name', position: 'position', level: 'role_level',
+      department: 'department', status: 'status', passwordHash: 'password_hash', mustChangePassword: 'must_change_password',
+      recoveryEmail: 'recovery_email', lastPasswordChange: 'last_password_change', permissions: 'permissions', createdAt: 'created_at'
+    };
+
+    function toUserRow(fields) {
+      return Object.fromEntries(Object.entries(fields).map(([key, value]) => [USER_COLUMNS[key], value]));
+    }
+
+    function fromUserRow(r) {
+      return {
+        id: r.id, username: r.username, name: r.full_name, position: r.position, level: r.role_level,
+        department: r.department || 'Executive Board', passwordHash: r.password_hash,
+        mustChangePassword: Boolean(r.must_change_password), recoveryEmail: r.recovery_email || '',
+        status: r.status || 'Active', lastPasswordChange: r.last_password_change || r.created_at,
+        createdAt: r.created_at, permissions: r.permissions || {}
+      };
+    }
+
+    // Gets the latest accounts, so an old browser copy is never used to check a password.
+    async function refreshUsers() {
+      if (!supabase) return;
+      try {
+        const { data, error } = await supabase.from('vv_users').select('*').limit(1000);
+        if (!error && data && data.length > 0) portalData.users = data.map(fromUserRow);
+        else if (error) console.warn('User refresh failed:', error);
+      } catch (e) {
+        console.warn('User refresh failed:', e);
+      }
+    }
+
+    // Changes ONE account. Returns true only after the database confirms the change.
+    async function saveUserFields(userId, changes) {
+      if (supabase) {
+        try {
+          const { data, error } = await supabase.from('vv_users').update(toUserRow(changes)).eq('id', userId).select('id');
+          if (error) {
+            console.error('User update error:', error);
+            showToast('NOT saved: ' + error.message, 'error');
+            return false;
+          }
+          if (!data || data.length === 0) {
+            showToast('NOT saved: the database did not update this account. Check the vv_users policies.', 'error');
+            return false;
+          }
+        } catch (e) {
+          console.error('User update exception:', e);
+          showToast('NOT saved: cannot reach the database.', 'error');
+          return false;
+        }
+      }
+      const user = portalData.users.find(u => u.id === userId);
+      if (user) Object.assign(user, changes);
+      cachePortalState();
+      return true;
+    }
+
+    function cachePortalState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(portalData));
+      } catch (e) {
+        console.warn('Local save warning:', e);
+      }
+    }
+
     async function initSystem() {
       // 1. Load LocalStorage immediately for instant zero-latency startup
       try {
@@ -305,13 +415,7 @@
               supabase.from('vv_audit_logs').select('*').limit(100)
             ]);
 
-            portalData.users = remoteUsers.map(r => ({
-              id: r.id, username: r.username, name: r.full_name, position: r.position, level: r.role_level,
-              department: r.department || 'Executive Board', passwordHash: r.password_hash,
-              mustChangePassword: Boolean(r.must_change_password), recoveryEmail: r.recovery_email || '',
-              status: r.status || 'Active', lastPasswordChange: r.last_password_change || r.created_at,
-              createdAt: r.created_at, permissions: r.permissions || {}
-            }));
+            portalData.users = remoteUsers.map(fromUserRow);
             if (mtgs.data) portalData.meetings = mtgs.data.map(m => ({ id: m.id, title: m.title, description: m.description, date: m.meeting_date, startTime: m.start_time, endTime: m.end_time, location: m.location, onlineLink: m.online_link, participants: m.participants || [], agenda: m.agenda, createdBy: m.created_by }));
             if (att.data) portalData.attendance = att.data.map(a => ({ id: a.id, meetingId: a.meeting_id, userId: a.user_id, status: a.status, recordedBy: a.recorded_by, recordedAt: a.recorded_at }));
             if (anns.data) portalData.announcements = anns.data.map(a => ({ id: a.id, title: a.title, category: a.category, content: a.content, linkUrl: a.link_url, authorId: a.author_id, authorName: a.author_name, createdAt: a.created_at }));
@@ -322,6 +426,10 @@
           } else if (!error && remoteUsers && remoteUsers.length === 0) {
             // Seed initial accounts to Supabase
             supabaseOnline = true;
+            // Only adds missing accounts; never overwrites existing ones.
+            const { error: seedError } = await supabase.from('vv_users')
+              .upsert(portalData.users.map(toUserRow), { onConflict: 'id', ignoreDuplicates: true });
+            if (seedError) showToast('Account setup failed: ' + seedError.message, 'error');
             await savePortalState();
           }
         } catch (err) {
@@ -338,20 +446,11 @@
     }
 
         async function savePortalState() {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(portalData));
-      } catch (e) {
-        console.warn('Local save warning:', e);
-      }
+      cachePortalState();
 
       if (!supabase || !supabaseOnline) return;
 
       const jobs = [
-        ['vv_users', portalData.users.map(u => ({
-          id: u.id, username: u.username, full_name: u.name, position: u.position, role_level: u.level,
-          department: u.department, status: u.status, password_hash: u.passwordHash, must_change_password: u.mustChangePassword,
-          recovery_email: u.recoveryEmail || '', last_password_change: u.lastPasswordChange, permissions: u.permissions, created_at: u.createdAt
-        }))],
         ['vv_meetings', portalData.meetings.map(m => ({
           id: m.id, title: m.title, description: m.description || '', meeting_date: m.date,
           start_time: m.startTime, end_time: m.endTime, location: m.location || '',
@@ -444,6 +543,7 @@
       queueMicrotask(() => chatLifecycle(getCurrentUser()));
       if (!user) {
         app.innerHTML = renderLoginView() + renderModal();
+        playIntro();
         lucide.createIcons();
         bindEvents();
         return;
@@ -459,6 +559,56 @@
       app.innerHTML = renderShell(user) + renderModal();
       lucide.createIcons();
       bindEvents();
+    }
+
+    // =========================================================================
+    // LOGIN INTRO (plays once each time the page is opened)
+    // =========================================================================
+    let introPlayed = false;
+
+    function playIntro() {
+      if (introPlayed) return;
+      introPlayed = true;
+
+      const tagline = 'Innovate Beyond Imagination';
+      let delay = 1.5; // seconds before the first letter appears
+      const words = tagline.split(' ').map(word =>
+        `<span class="vv-intro-word">${[...word].map(letter => {
+          const span = `<span class="vv-intro-letter" style="animation-delay:${delay.toFixed(2)}s">${letter}</span>`;
+          delay += 0.1; // raise this number to make the text appear more slowly
+          return span;
+        }).join('')}</span>`
+      ).join(' ');
+
+      const intro = document.createElement('div');
+      intro.id = 'vv-intro';
+      intro.innerHTML = `
+        <img class="vv-intro-logo" src="https://res.cloudinary.com/mpoalkr6/image/upload/f_auto,q_auto/VISION_1-removebg-preview" alt="VisionVerse">
+        <div class="vv-intro-text" role="img" aria-label="${tagline}">${words}</div>
+        <div class="vv-intro-line"></div>
+        <button type="button" id="vv-intro-skip">Skip intro</button>`;
+
+      const app = document.getElementById('app');
+      app.inert = true; // stops typing into the hidden login form
+      document.body.appendChild(intro);
+
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        document.removeEventListener('keydown', onKey);
+        intro.classList.add('vv-intro-out');
+        app.inert = false;
+        setTimeout(() => {
+          intro.remove();
+          document.getElementById('login-username')?.focus();
+        }, 800);
+      };
+      const onKey = e => { if (e.key === 'Escape') finish(); };
+      const timer = setTimeout(finish, 6000); // total time on screen
+      intro.addEventListener('click', finish);
+      document.addEventListener('keydown', onKey);
     }
 
     function renderLoginView() {
@@ -2472,6 +2622,7 @@
         e.preventDefault();
         const uname = document.getElementById('login-username').value.trim().toLowerCase();
         const pass = document.getElementById('login-password').value;
+        await refreshUsers();
         const user = portalData.users.find(u => u.username.toLowerCase() === uname);
         if (!user || (await hashPassword(pass)) !== user.passwordHash) {
           showToast('Invalid credentials.', 'error');
@@ -2512,10 +2663,10 @@
         const p2 = document.getElementById('first-confirm-pass').value;
         const email = document.getElementById('first-recovery-email').value.trim();
         if (p1 !== p2) { showToast('Passwords do not match.', 'error'); return; }
-        user.passwordHash = await hashPassword(p1);
-        user.mustChangePassword = false;
-        if (email) user.recoveryEmail = email;
-        await savePortalState();
+        if (p1 === 'Visionverse 123') { showToast('Choose a password different from the default.', 'error'); return; }
+        const changes = { passwordHash: await hashPassword(p1), mustChangePassword: false, lastPasswordChange: new Date().toISOString() };
+        if (email) changes.recoveryEmail = email;
+        if (!(await saveUserFields(user.id, changes))) return;
         showToast('Password updated.', 'success');
         renderApp();
       });
@@ -2714,7 +2865,7 @@
       document.getElementById('user-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const uname = document.getElementById('nu-username').value.trim().toLowerCase();
-        portalData.users.push({
+        const newUser = {
           id: 'usr_' + Date.now(),
           username: uname,
           name: document.getElementById('nu-name').value.trim(),
@@ -2728,10 +2879,41 @@
           lastPasswordChange: new Date().toISOString(),
           createdAt: new Date().toISOString(),
           permissions: {}
-        });
+        };
+        if (supabase) {
+          const { error } = await supabase.from('vv_users').insert(toUserRow(newUser));
+          if (error) { showToast('Account NOT created: ' + error.message, 'error'); return; }
+        }
+        portalData.users.push(newUser);
         uiState.modal = null;
         await savePortalState();
         showToast('Account provisioned.', 'success');
+        renderApp();
+      });
+
+      // Security & Password page
+      document.getElementById('change-password-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const current = document.getElementById('sec-current-pass').value;
+        const p1 = document.getElementById('sec-new-pass').value;
+        const p2 = document.getElementById('sec-confirm-pass').value;
+        if (p1 !== p2) { showToast('Passwords do not match.', 'error'); return; }
+        if (p1 === 'Visionverse 123') { showToast('Choose a password different from the default.', 'error'); return; }
+        await refreshUsers();
+        const user = getCurrentUser();
+        if (!user || (await hashPassword(current)) !== user.passwordHash) { showToast('Current password is wrong.', 'error'); return; }
+        const saved = await saveUserFields(user.id, { passwordHash: await hashPassword(p1), mustChangePassword: false, lastPasswordChange: new Date().toISOString() });
+        if (!saved) return;
+        showToast('Password updated.', 'success');
+        renderApp();
+      });
+
+      // Account Settings page
+      document.getElementById('update-recovery-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const recoveryEmail = document.getElementById('settings-recovery-email').value.trim();
+        if (!(await saveUserFields(getCurrentUser().id, { recoveryEmail }))) return;
+        showToast('Settings saved.', 'success');
         renderApp();
       });
 
@@ -2759,10 +2941,9 @@
         const p2 = document.getElementById('fp-confirm-pass').value;
         if (p1 !== p2) { showToast('Passwords do not match.', 'error'); return; }
         const u = portalData.users.find(x => x.username === uiState.fpUsername);
-        u.passwordHash = await hashPassword(p1);
-        u.mustChangePassword = false;
+        const saved = await saveUserFields(u.id, { passwordHash: await hashPassword(p1), mustChangePassword: false, lastPasswordChange: new Date().toISOString() });
+        if (!saved) return;
         uiState.modal = null;
-        await savePortalState();
         showToast('Password reset successfully.', 'success');
         renderApp();
       });
