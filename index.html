@@ -78,10 +78,6 @@
     input[type="date"], input[type="time"] { color-scheme: dark; }
     input[type="date"]::-webkit-calendar-picker-indicator,
     input[type="time"]::-webkit-calendar-picker-indicator { cursor: pointer; }
-    .chat-body a { color: #22d3ee; text-decoration: underline; }
-    .chat-mention { background: rgba(249,115,22,.2); color: #fb923c; border-radius: 4px; padding: 0 3px; font-weight: 600; }
-    .chat-flash { animation: chatflash 1.4s ease; }
-    @keyframes chatflash { 0%,60% { background: rgba(249,115,22,.25); } 100% { background: transparent; } }
     ::-webkit-scrollbar {
       width: 6px;
       height: 6px;
@@ -95,6 +91,47 @@
     }
     ::-webkit-scrollbar-thumb:hover {
       background: #F97316;
+    }
+    /* Login intro */
+    #vv-intro {
+      position: fixed; inset: 0; z-index: 100; padding: 24px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background: radial-gradient(circle at 50% 42%, #111a33 0%, #060913 65%);
+      cursor: pointer; transition: opacity 0.8s ease;
+    }
+    #vv-intro.vv-intro-out { opacity: 0; pointer-events: none; }
+    .vv-intro-logo {
+      width: min(220px, 55vw); height: auto;
+      opacity: 0; animation: vvLogoIn 1.6s cubic-bezier(0.2, 0.7, 0.2, 1) 0.2s forwards;
+    }
+    .vv-intro-text {
+      margin-top: 28px; text-align: center; max-width: 100%;
+      font-family: 'Poppins', sans-serif; font-weight: 600; text-transform: uppercase;
+      font-size: clamp(14px, 3.6vw, 26px); letter-spacing: 0.18em; line-height: 1.8; color: #F8FAFC;
+    }
+    .vv-intro-word { display: inline-block; white-space: nowrap; margin: 0 0.4em; }
+    .vv-intro-letter { display: inline-block; opacity: 0; animation: vvLetterIn 0.7s ease forwards; }
+    .vv-intro-line {
+      height: 2px; width: 0; margin-top: 18px;
+      background: linear-gradient(90deg, #F97316, #DC2626, #06B6D4);
+      animation: vvLineIn 1s ease 4s forwards;
+    }
+    #vv-intro-skip {
+      position: absolute; bottom: 24px; right: 24px; padding: 8px 16px; border-radius: 9999px;
+      border: 1px solid #334155; background: transparent; color: #94A3B8; font-size: 12px;
+    }
+    #vv-intro-skip:hover, #vv-intro-skip:focus-visible { color: #fff; border-color: #F97316; }
+    @keyframes vvLogoIn {
+      from { opacity: 0; transform: scale(0.75); filter: blur(10px); }
+      to { opacity: 1; transform: scale(1); filter: blur(0) drop-shadow(0 0 28px rgba(249, 115, 22, 0.45)); }
+    }
+    @keyframes vvLetterIn {
+      from { opacity: 0; transform: translateY(8px); filter: blur(4px); }
+      to { opacity: 1; transform: translateY(0); filter: blur(0); }
+    }
+    @keyframes vvLineIn { to { width: min(260px, 60vw); } }
+    @media (prefers-reduced-motion: reduce) {
+      .vv-intro-logo, .vv-intro-letter, .vv-intro-line { animation-duration: 0.01s; animation-delay: 0s !important; }
     }
   </style>
 </head>
@@ -275,6 +312,75 @@
       };
     }
 
+    // =========================================================================
+    // USER ACCOUNTS (the database is the source of truth)
+    // =========================================================================
+    const USER_COLUMNS = {
+      id: 'id', username: 'username', name: 'full_name', position: 'position', level: 'role_level',
+      department: 'department', status: 'status', passwordHash: 'password_hash', mustChangePassword: 'must_change_password',
+      recoveryEmail: 'recovery_email', lastPasswordChange: 'last_password_change', permissions: 'permissions', createdAt: 'created_at'
+    };
+
+    function toUserRow(fields) {
+      return Object.fromEntries(Object.entries(fields).map(([key, value]) => [USER_COLUMNS[key], value]));
+    }
+
+    function fromUserRow(r) {
+      return {
+        id: r.id, username: r.username, name: r.full_name, position: r.position, level: r.role_level,
+        department: r.department || 'Executive Board', passwordHash: r.password_hash,
+        mustChangePassword: Boolean(r.must_change_password), recoveryEmail: r.recovery_email || '',
+        status: r.status || 'Active', lastPasswordChange: r.last_password_change || r.created_at,
+        createdAt: r.created_at, permissions: r.permissions || {}
+      };
+    }
+
+    // Gets the latest accounts, so an old browser copy is never used to check a password.
+    async function refreshUsers() {
+      if (!supabase) return;
+      try {
+        const { data, error } = await supabase.from('vv_users').select('*').limit(1000);
+        if (!error && data && data.length > 0) portalData.users = data.map(fromUserRow);
+        else if (error) console.warn('User refresh failed:', error);
+      } catch (e) {
+        console.warn('User refresh failed:', e);
+      }
+    }
+
+    // Changes ONE account. Returns true only after the database confirms the change.
+    async function saveUserFields(userId, changes) {
+      if (supabase) {
+        try {
+          const { data, error } = await supabase.from('vv_users').update(toUserRow(changes)).eq('id', userId).select('id');
+          if (error) {
+            console.error('User update error:', error);
+            showToast('NOT saved: ' + error.message, 'error');
+            return false;
+          }
+          if (!data || data.length === 0) {
+            showToast('NOT saved: the database did not update this account. Check the vv_users policies.', 'error');
+            return false;
+          }
+        } catch (e) {
+          console.error('User update exception:', e);
+          showToast('NOT saved: cannot reach the database.', 'error');
+          return false;
+        }
+      }
+      const user = portalData.users.find(u => u.id === userId);
+      if (user) Object.assign(user, changes);
+      cachePortalState();
+      return true;
+    }
+
+    function cachePortalState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(portalData));
+      } catch (e) {
+        console.warn('Local save warning:', e);
+      }
+    }
+
     async function initSystem() {
       // 1. Load LocalStorage immediately for instant zero-latency startup
       try {
@@ -310,7 +416,7 @@
               supabase.from('vv_audit_logs').select('*').limit(100)
             ]);
 
-            portalData.users = remoteUsers.map(mapRemoteUser);
+            portalData.users = remoteUsers.map(fromUserRow);
             if (mtgs.data) portalData.meetings = mtgs.data.map(m => ({ id: m.id, title: m.title, description: m.description, date: m.meeting_date, startTime: m.start_time, endTime: m.end_time, location: m.location, onlineLink: m.online_link, participants: m.participants || [], agenda: m.agenda, createdBy: m.created_by }));
             if (att.data) portalData.attendance = att.data.map(a => ({ id: a.id, meetingId: a.meeting_id, userId: a.user_id, status: a.status, recordedBy: a.recorded_by, recordedAt: a.recorded_at }));
             if (anns.data) portalData.announcements = anns.data.map(a => ({ id: a.id, title: a.title, category: a.category, content: a.content, linkUrl: a.link_url, authorId: a.author_id, authorName: a.author_name, createdAt: a.created_at }));
@@ -318,10 +424,13 @@
             if (tasks.data) portalData.tasks = tasks.data.map(t => ({ id: t.id, title: t.title, description: t.description, assigneeId: t.assignee_id, priority: t.priority, deadline: t.deadline, status: t.status, createdAt: t.created_at }));
             if (docs.data) portalData.documents = docs.data.map(d => ({ id: d.id, title: d.title, category: d.category, description: d.description, url: d.file_url, createdAt: d.created_at }));
             if (logs.data) portalData.auditLogs = logs.data.map(l => ({ id: l.id, timestamp: l.created_at, actor: l.actor, category: l.category || 'System', action: l.action, details: l.details }));
-            markSynced();
           } else if (!error && remoteUsers && remoteUsers.length === 0) {
             // Seed initial accounts to Supabase
             supabaseOnline = true;
+            // Only adds missing accounts; never overwrites existing ones.
+            const { error: seedError } = await supabase.from('vv_users')
+              .upsert(portalData.users.map(toUserRow), { onConflict: 'id', ignoreDuplicates: true });
+            if (seedError) showToast('Account setup failed: ' + seedError.message, 'error');
             await savePortalState();
           }
         } catch (err) {
@@ -329,28 +438,27 @@
         }
       }
 
-      // One-time rename: Vortex -> Kurumi
+      // One-time rename (Vortex -> Kurumi) and make sure the Moderator / Administrator accounts exist
       try {
         const vx = portalData.users.find(u => u.id === 'usr_05' && u.username === 'vortex');
-        if (vx) { vx.username = 'kurumi'; vx.name = 'Kurumi'; await savePortalState(); }
-      } catch (e) { console.warn('Rename migration warning:', e); }
-
-      // Make sure the Moderator / Administrator accounts exist (no Meeting Schedule or Attendance access)
-      try {
+        if (vx) await saveUserFields('usr_05', { username: 'kurumi', name: 'Kurumi' });
         const base = { manageMeetings: false, manageAttendance: false, viewMeetings: false, manageAnnouncements: true, manageProjects: true, manageTasks: true, manageDocuments: true, viewReports: true, viewAuditLogs: true };
         const extra = [
           { id: 'usr_08', username: 'kivoo', name: 'Kivoo', position: 'Moderator', level: 6, department: 'Moderation', permissions: { ...base, manageUsers: false, managePermissions: false, manageSystem: false } },
           { id: 'usr_09', username: 'noir', name: 'Noir', position: 'Moderator', level: 6, department: 'Moderation', permissions: { ...base, manageUsers: false, managePermissions: false, manageSystem: false } },
           { id: 'usr_10', username: 'zuzu', name: 'Zuzu', position: 'Administrator', level: 5, department: 'Administration', permissions: { ...base, manageUsers: true, managePermissions: true, manageSystem: true } }
         ];
-        let added = false;
         for (const x of extra) {
           if (portalData.users.some(u => u.username === x.username || u.id === x.id)) continue;
           const now = new Date().toISOString();
-          portalData.users.push({ ...x, passwordHash: await hashPassword('Visionverse 123'), mustChangePassword: true, recoveryEmail: '', status: 'Active', lastPasswordChange: now, createdAt: now });
-          added = true;
+          const acct = { ...x, passwordHash: await hashPassword('Visionverse 123'), mustChangePassword: true, recoveryEmail: '', status: 'Active', lastPasswordChange: now, createdAt: now };
+          if (supabase && supabaseOnline) {
+            const { error } = await supabase.from('vv_users').upsert(toUserRow(acct), { onConflict: 'id', ignoreDuplicates: true });
+            if (error) { console.warn('Could not create ' + x.username + ':', error); continue; }
+          }
+          portalData.users.push(acct);
         }
-        if (added) await savePortalState();
+        cachePortalState();
       } catch (e) { console.warn('Staff account setup warning:', e); }
 
       let savedSession = null;
@@ -373,66 +481,11 @@
     }
 
         async function savePortalState() {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(portalData));
-      } catch (e) {
-        console.warn('Local save warning:', e);
-      }
+      cachePortalState();
 
-      if (!supabase || !supabaseOnline) return false;
-      return await pushJobs(buildSyncJobs());
-    }
+      if (!supabase || !supabaseOnline) return;
 
-    function mapRemoteUser(r) {
-      return {
-        id: r.id, username: r.username, name: r.full_name, position: r.position, level: r.role_level,
-        department: r.department || 'Executive Board', passwordHash: r.password_hash,
-        mustChangePassword: Boolean(r.must_change_password), recoveryEmail: r.recovery_email || '',
-        status: r.status || 'Active', lastPasswordChange: r.last_password_change || r.created_at,
-        createdAt: r.created_at, permissions: r.permissions || {}
-      };
-    }
-
-    function userToRow(u) {
-      return {
-        id: u.id, username: u.username, full_name: u.name, position: u.position, role_level: u.level,
-        department: u.department, status: u.status, password_hash: u.passwordHash, must_change_password: u.mustChangePassword,
-        recovery_email: u.recoveryEmail || '', last_password_change: u.lastPasswordChange, permissions: u.permissions, created_at: u.createdAt
-      };
-    }
-
-    // Remember what the cloud already has, so we only upload rows THIS browser changed.
-    // (Uploading everything let a stale tab overwrite a newer password with the old one.)
-    const syncedRows = {};
-    function markSynced() {
-      buildSyncJobs().forEach(([t, rows]) => rows.forEach(r => { syncedRows[t + ':' + r.id] = JSON.stringify(r); }));
-    }
-
-    async function pushJobs(jobs) {
-      let ok = true;
-      for (const [table, rows] of jobs) {
-        const dirty = rows.filter(r => syncedRows[table + ':' + r.id] !== JSON.stringify(r));
-        if (dirty.length === 0) continue;
-        try {
-          const { error } = await supabase.from(table).upsert(dirty, { onConflict: 'id' });
-          if (error) {
-            ok = false;
-            console.error('Save error on ' + table + ':', error);
-            showToast('Save failed (' + table + '): ' + error.message, 'error');
-          } else {
-            dirty.forEach(r => { syncedRows[table + ':' + r.id] = JSON.stringify(r); });
-          }
-        } catch (e) {
-          ok = false;
-          console.error('Save exception on ' + table + ':', e);
-        }
-      }
-      return ok;
-    }
-
-    function buildSyncJobs() {
-      return [
-        ['vv_users', portalData.users.map(userToRow)],
+      const jobs = [
         ['vv_meetings', portalData.meetings.map(m => ({
           id: m.id, title: m.title, description: m.description || '', meeting_date: m.date,
           start_time: m.startTime, end_time: m.endTime, location: m.location || '',
@@ -463,6 +516,19 @@
           action: l.action, details: l.details
         }))]
       ];
+
+      for (const [table, rows] of jobs) {
+        if (rows.length === 0) continue;
+        try {
+          const { error } = await supabase.from(table).upsert(rows, { onConflict: 'id' });
+          if (error) {
+            console.error('Save error on ' + table + ':', error);
+            showToast('Save failed (' + table + '): ' + error.message, 'error');
+          }
+        } catch (e) {
+          console.error('Save exception on ' + table + ':', e);
+        }
+      }
     }
 
     function recordAudit(actor, action, details, category = 'System') {
@@ -523,9 +589,11 @@
       if (!portalData) return;
 
       const user = getCurrentUser();
+      // Runs after the page below has been drawn.
+      queueMicrotask(() => chatLifecycle(getCurrentUser()));
       if (!user) {
-        chatStop();
         app.innerHTML = renderLoginView() + renderModal();
+        playIntro();
         lucide.createIcons();
         bindEvents();
         return;
@@ -541,8 +609,56 @@
       app.innerHTML = renderShell(user) + renderModal();
       lucide.createIcons();
       bindEvents();
-      chatStart(user);
-      if (uiState.activeTab === 'chat') chatMount();
+    }
+
+    // =========================================================================
+    // LOGIN INTRO (plays once each time the page is opened)
+    // =========================================================================
+    let introPlayed = false;
+
+    function playIntro() {
+      if (introPlayed) return;
+      introPlayed = true;
+
+      const tagline = 'Innovate Beyond Imagination';
+      let delay = 1.5; // seconds before the first letter appears
+      const words = tagline.split(' ').map(word =>
+        `<span class="vv-intro-word">${[...word].map(letter => {
+          const span = `<span class="vv-intro-letter" style="animation-delay:${delay.toFixed(2)}s">${letter}</span>`;
+          delay += 0.1; // raise this number to make the text appear more slowly
+          return span;
+        }).join('')}</span>`
+      ).join(' ');
+
+      const intro = document.createElement('div');
+      intro.id = 'vv-intro';
+      intro.innerHTML = `
+        <img class="vv-intro-logo" src="https://res.cloudinary.com/mpoalkr6/image/upload/f_auto,q_auto/VISION_1-removebg-preview" alt="VisionVerse">
+        <div class="vv-intro-text" role="img" aria-label="${tagline}">${words}</div>
+        <div class="vv-intro-line"></div>
+        <button type="button" id="vv-intro-skip">Skip intro</button>`;
+
+      const app = document.getElementById('app');
+      app.inert = true; // stops typing into the hidden login form
+      document.body.appendChild(intro);
+
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        document.removeEventListener('keydown', onKey);
+        intro.classList.add('vv-intro-out');
+        app.inert = false;
+        setTimeout(() => {
+          intro.remove();
+          document.getElementById('login-username')?.focus();
+        }, 800);
+      };
+      const onKey = e => { if (e.key === 'Escape') finish(); };
+      const timer = setTimeout(finish, 6000); // total time on screen
+      intro.addEventListener('click', finish);
+      document.addEventListener('keydown', onKey);
     }
 
     function renderLoginView() {
@@ -691,6 +807,7 @@
           title: 'MAIN',
           items: [
             { id: 'dashboard', label: 'Dashboard', icon: 'layout-dashboard', visible: true },
+            { id: 'chat', label: 'Team Chat', icon: 'message-circle', visible: true },
             { id: 'announcements', label: 'Information Centre', icon: 'megaphone', visible: true },
             { id: 'meetings', label: 'Meeting Schedule', icon: 'calendar', visible: canViewMeetings(user), badge: ceo ? 'CEO' : null },
             { id: 'attendance', label: 'Meeting Attendance', icon: 'user-check', visible: canViewMeetings(user) }
@@ -702,8 +819,7 @@
             { id: 'projects', label: 'Projects', icon: 'folder-kanban', visible: true },
             { id: 'tasks', label: 'Tasks', icon: 'check-square', visible: true },
             { id: 'documents', label: 'Documents', icon: 'file-text', visible: true },
-            { id: 'directory', label: 'Staff Directory', icon: 'users', visible: true },
-            { id: 'chat', label: 'Team Chat', icon: 'message-circle', visible: true }
+            { id: 'directory', label: 'Staff Directory', icon: 'users', visible: true }
           ]
         },
         {
@@ -767,7 +883,6 @@
                           ${!uiState.sidebarCollapsed ? `
                             <span class="flex-1 text-left truncate">${escapeHtml(item.label)}</span>
                             ${item.badge ? `<span class="px-1.5 py-0.5 text-[9px] font-bold rounded bg-orange-500/20 text-orange-400 border border-orange-500/30">${item.badge}</span>` : ''}
-                            ${item.id === 'chat' ? chatBadgeHtml() : ''}
                           ` : ''}
                         </button>
                       `;
@@ -881,6 +996,7 @@
     function renderTabContent(user) {
       switch (uiState.activeTab) {
         case 'dashboard': return renderDashboard(user);
+        case 'chat': return renderChat();
         case 'announcements': return renderInfoCentre(user);
         case 'meetings': return canViewMeetings(user) ? renderMeetings(user) : renderNoAccess();
         case 'attendance': return canViewMeetings(user) ? renderAttendance(user) : renderNoAccess();
@@ -888,7 +1004,6 @@
         case 'tasks': return renderTasks(user);
         case 'documents': return renderDocuments(user);
         case 'directory': return renderDirectory(user);
-        case 'chat': return renderChat(user);
         case 'reports': return renderReports(user);
         case 'departments': return renderDepartments(user);
         case 'users': return renderUserManagement(user);
@@ -1936,6 +2051,624 @@
     }
 
     // =========================================================================
+    // TEAM CHAT
+    // =========================================================================
+    const CHAT_LOCAL_KEY = 'vv_chat_local_v1';
+    const CHAT_EMOJIS = ['👍', '❤️', '😂', '🎉', '👀', '✅'];
+    const CHAT_PAGE = 100;
+    const CHAT_MAX_LEN = 4000;
+    const CHAT_DEFAULT_CHANNELS = [
+      { id: 'ch_general', name: 'general', type: 'channel', members: [], announceOnly: false },
+      { id: 'ch_announcements', name: 'announcements', type: 'channel', members: [], announceOnly: true },
+      { id: 'ch_random', name: 'random', type: 'channel', members: [], announceOnly: false }
+    ];
+
+    function newChatState(userId = null) {
+      return {
+        userId, ready: false, remote: false, channels: [], messages: new Map(), reads: new Map(),
+        activeId: 'ch_general', drafts: {}, replyTo: null, editingId: null, search: '', showPinned: false,
+        pickerFor: null, creating: false, mobileOpen: false, online: new Set(), typing: new Map(),
+        hasOlder: new Set(), sending: false, live: null, poll: null, lastTypingSent: 0
+      };
+    }
+    let chat = newChatState();
+
+    const fromChannelRow = r => ({ id: r.id, name: r.name, type: r.type, members: r.members || [], announceOnly: Boolean(r.announce_only), createdBy: r.created_by });
+    const toChannelRow = c => ({ id: c.id, name: c.name, type: c.type, members: c.members, announce_only: c.announceOnly, created_by: c.createdBy || null });
+    const fromMsgRow = r => ({
+      id: r.id, channelId: r.channel_id, senderId: r.sender_id, content: r.content || '', replyTo: r.reply_to,
+      fileUrl: r.file_url, fileName: r.file_name, fileType: r.file_type, reactions: r.reactions || {},
+      pinned: Boolean(r.pinned), deleted: Boolean(r.deleted), editedAt: r.edited_at, createdAt: r.created_at
+    });
+    const toMsgRow = m => ({
+      id: m.id, channel_id: m.channelId, sender_id: m.senderId, content: m.content, reply_to: m.replyTo || null,
+      file_url: m.fileUrl || null, file_name: m.fileName || null, file_type: m.fileType || null
+    });
+
+    const chatUser = id => portalData.users.find(u => u.id === id);
+    const chatName = id => chatUser(id)?.name || 'Former member';
+    const canSeeChannel = c => c.type === 'channel' || c.members.includes(chat.userId);
+    const getChannel = id => chat.channels.find(c => c.id === id);
+    const canModerate = () => { const u = getCurrentUser(); return Boolean(u && (isCEO(u) || u.permissions?.manageSystem)); };
+    const canPostIn = c => {
+      const u = getCurrentUser();
+      return !c.announceOnly || isCEO(u) || Boolean(u?.permissions?.manageAnnouncements);
+    };
+
+    function channelTitle(c) {
+      if (c.type !== 'dm') return c.name;
+      return chatName(c.members.find(id => id !== chat.userId) || chat.userId);
+    }
+
+    function channelMessages(id) {
+      return [...chat.messages.values()]
+        .filter(m => m.channelId === id)
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    }
+
+    function unreadCount(id) {
+      const since = new Date(chat.reads.get(chat.userId + '|' + id) || 0);
+      return channelMessages(id).filter(m => !m.deleted && m.senderId !== chat.userId && new Date(m.createdAt) > since).length;
+    }
+
+    function totalUnread() {
+      return chat.channels.filter(canSeeChannel).reduce((n, c) => n + unreadCount(c.id), 0);
+    }
+
+    // ---------- storage ----------
+    function saveLocalChat() {
+      if (chat.remote) return;
+      try {
+        localStorage.setItem(CHAT_LOCAL_KEY, JSON.stringify({
+          channels: chat.channels, messages: [...chat.messages.values()], reads: [...chat.reads]
+        }));
+      } catch (e) { showToast('Browser storage is full. Chat could not be saved.', 'error'); }
+    }
+
+    function loadLocalChat() {
+      let data = null;
+      try { data = JSON.parse(localStorage.getItem(CHAT_LOCAL_KEY)); } catch (e) { console.warn('Chat cache read error:', e); }
+      chat.channels = data?.channels?.length ? data.channels : CHAT_DEFAULT_CHANNELS.map(c => ({ ...c }));
+      chat.messages = new Map((data?.messages || []).map(m => [m.id, m]));
+      chat.reads = new Map(data?.reads || []);
+    }
+
+    function chatError(label, error) {
+      console.error('Chat ' + label + ':', error);
+      showToast('Chat ' + label + ' failed: ' + (error?.message || 'network error'), 'error');
+    }
+
+    function ingestMessage(m, notify) {
+      const isNew = !chat.messages.has(m.id);
+      chat.messages.set(m.id, m);
+      if (!isNew || !notify || m.senderId === chat.userId || m.deleted) return;
+      const c = getChannel(m.channelId);
+      if (!c || !canSeeChannel(c)) return;
+      if (uiState.activeTab === 'chat' && chat.activeId === c.id && !document.hidden) return;
+      const me = getCurrentUser();
+      const mentioned = mentionsUser(m.content, me);
+      if (c.type === 'dm' || mentioned) {
+        showToast(`${chatName(m.senderId)} ${mentioned ? 'mentioned you' : 'sent you a message'}`, 'info');
+      }
+    }
+
+    function mentionsUser(text, user) {
+      if (!user) return false;
+      return (text.toLowerCase().match(/@[a-z0-9_]+/g) || []).some(t => t === '@' + user.username.toLowerCase() || t === '@everyone');
+    }
+
+    async function syncChat(notify = true) {
+      if (!chat.remote) return;
+      const session = chat;
+      const ch = await supabase.from('vv_chat_channels').select('*');
+      if (ch.error || session !== chat) return;
+      chat.channels = ch.data.map(fromChannelRow);
+      const ids = chat.channels.filter(canSeeChannel).map(c => c.id);
+      const [msgs, active, reads] = await Promise.all([
+        supabase.from('vv_chat_messages').select('*').in('channel_id', ids).order('created_at', { ascending: false }).limit(500),
+        supabase.from('vv_chat_messages').select('*').eq('channel_id', chat.activeId).order('created_at', { ascending: false }).limit(CHAT_PAGE),
+        supabase.from('vv_chat_reads').select('*').in('channel_id', ids)
+      ]);
+      if (session !== chat) return;
+      (reads.data || []).forEach(r => mergeRead(r.user_id, r.channel_id, r.last_read_at));
+      [...(msgs.data || []), ...(active.data || [])].forEach(r => ingestMessage(fromMsgRow(r), notify));
+      if (active.data?.length === CHAT_PAGE) chat.hasOlder.add(chat.activeId);
+      refreshChat();
+    }
+
+    function mergeRead(userId, channelId, at) {
+      const key = userId + '|' + channelId;
+      if (!chat.reads.has(key) || new Date(at) > new Date(chat.reads.get(key))) chat.reads.set(key, at);
+    }
+
+    async function startChat(userId) {
+      chat = newChatState(userId);
+      const session = chat;
+      if (supabase && supabaseOnline) {
+        const probe = await supabase.from('vv_chat_channels').select('id').limit(1);
+        if (session !== chat) return;
+        chat.remote = !probe.error;
+        if (probe.error) console.warn('Chat tables unavailable, using local mode:', probe.error.message);
+      }
+      if (chat.remote) {
+        const { error } = await supabase.from('vv_chat_channels')
+          .upsert(CHAT_DEFAULT_CHANNELS.map(toChannelRow), { onConflict: 'id', ignoreDuplicates: true });
+        if (error) chatError('setup', error);
+        await syncChat(false);
+        if (session !== chat) return;
+        connectLive();
+        // Fallback in case Realtime is disabled or the socket drops.
+        chat.poll = setInterval(() => syncChat().catch(e => console.warn('Chat poll:', e)), 8000);
+      } else {
+        loadLocalChat();
+      }
+      chat.ready = true;
+      refreshChat();
+    }
+
+    function stopChat() {
+      if (chat.poll) clearInterval(chat.poll);
+      if (chat.live && supabase) supabase.removeChannel(chat.live);
+      chat = newChatState();
+    }
+
+    function connectLive() {
+      const session = chat;
+      const live = supabase.channel('vv-chat-live', { config: { presence: { key: chat.userId } } });
+      live
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'vv_chat_messages' }, p => {
+          if (session !== chat || !p.new?.id) return;
+          const m = fromMsgRow(p.new);
+          if (!getChannel(m.channelId)) { syncChat(); return; }
+          if (!canSeeChannel(getChannel(m.channelId))) return;
+          chat.typing.delete(m.channelId + '|' + m.senderId);
+          ingestMessage(m, true);
+          refreshChat();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'vv_chat_reads' }, p => {
+          if (session !== chat || !p.new?.user_id) return;
+          mergeRead(p.new.user_id, p.new.channel_id, p.new.last_read_at);
+          refreshChat();
+        })
+        .on('presence', { event: 'sync' }, () => {
+          if (session !== chat) return;
+          chat.online = new Set(Object.keys(live.presenceState()));
+          refreshChat();
+        })
+        .on('broadcast', { event: 'typing' }, ({ payload }) => {
+          if (session !== chat || payload.userId === chat.userId) return;
+          chat.typing.set(payload.channelId + '|' + payload.userId, Date.now() + 3000);
+          paintTyping();
+          setTimeout(paintTyping, 3100);
+        })
+        .subscribe(status => { if (status === 'SUBSCRIBED') live.track({ at: Date.now() }); });
+      chat.live = live;
+    }
+
+    // Called after every portal render.
+    function chatLifecycle(user) {
+      if (!user || user.mustChangePassword) { if (chat.userId) stopChat(); return; }
+      if (chat.userId !== user.id) { if (chat.userId) stopChat(); startChat(user.id).catch(e => chatError('startup', e)); }
+      refreshChat();
+    }
+
+    // ---------- actions ----------
+    async function markRead(id) {
+      const latest = channelMessages(id).at(-1);
+      if (!latest || unreadCount(id) === 0) return;
+      mergeRead(chat.userId, id, latest.createdAt);
+      if (!chat.remote) { saveLocalChat(); return; }
+      const { error } = await supabase.from('vv_chat_reads').upsert(
+        { user_id: chat.userId, channel_id: id, last_read_at: latest.createdAt }, { onConflict: 'user_id,channel_id' });
+      if (error) console.warn('Chat read receipt:', error.message);
+    }
+
+    async function sendMessage(file) {
+      const c = getChannel(chat.activeId);
+      if (!c || !canPostIn(c) || chat.sending) return;
+      const session = chat;
+      const channelId = c.id;
+      const text = (chat.drafts[channelId] || '').trim();
+      if (!text && !file) return;
+      if (text.length > CHAT_MAX_LEN) { showToast(`Message is too long (max ${CHAT_MAX_LEN} characters).`, 'error'); return; }
+
+      if (chat.editingId && !file) {
+        const m = chat.messages.get(chat.editingId);
+        if (m && await updateMessage(m, { content: text, editedAt: new Date().toISOString() })) {
+          chat.editingId = null; chat.drafts[channelId] = ''; refreshChat();
+        }
+        return;
+      }
+
+      const msg = {
+        id: 'msg_' + crypto.randomUUID(), channelId, senderId: chat.userId, content: text,
+        replyTo: chat.replyTo, reactions: {}, pinned: false, deleted: false, createdAt: new Date().toISOString()
+      };
+      chat.sending = true;
+      try {
+        if (file) {
+          if (!chat.remote) { showToast('File sharing needs the Supabase chat tables.', 'warning'); return; }
+          if (file.size > 10 * 1024 * 1024) { showToast('File is too large (max 10 MB).', 'error'); return; }
+          showToast('Uploading file...', 'info');
+          const path = 'chat/' + crypto.randomUUID() + '_' + file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+          const { error } = await supabase.storage.from('visionverse-docs').upload(path, file, { contentType: file.type || undefined });
+          if (error) { chatError('upload', error); return; }
+          msg.fileUrl = supabase.storage.from('visionverse-docs').getPublicUrl(path).data.publicUrl;
+          msg.fileName = file.name;
+          msg.fileType = file.type;
+        }
+        if (chat.remote) {
+          const { data, error } = await supabase.from('vv_chat_messages').insert(toMsgRow(msg)).select().single();
+          if (error) { chatError('send', error); return; }
+          msg.createdAt = data.created_at;
+        }
+        if (session !== chat) return;
+        chat.messages.set(msg.id, msg);
+        // Keep anything typed while the message was sending.
+        if ((chat.drafts[channelId] || '').trim() === text) chat.drafts[channelId] = '';
+        chat.replyTo = null;
+        saveLocalChat();
+        refreshChat(true);
+      } catch (e) {
+        chatError('send', e);
+      } finally {
+        session.sending = false;
+      }
+    }
+
+    async function updateMessage(m, changes) {
+      const next = { ...m, ...changes };
+      if (chat.remote) {
+        const columns = { content: 'content', editedAt: 'edited_at', pinned: 'pinned', deleted: 'deleted', fileUrl: 'file_url', fileName: 'file_name', fileType: 'file_type', reactions: 'reactions' };
+        const row = Object.fromEntries(Object.entries(changes).map(([k, v]) => [columns[k], v]));
+        const { error } = await supabase.from('vv_chat_messages').update(row).eq('id', m.id);
+        if (error) { chatError('update', error); return false; }
+      }
+      chat.messages.set(m.id, next);
+      saveLocalChat();
+      refreshChat();
+      return true;
+    }
+
+    async function toggleReaction(id, emoji) {
+      const m = chat.messages.get(id);
+      if (!m || m.deleted) return;
+      chat.pickerFor = null;
+      if (chat.remote) {
+        // Done inside the database so two people reacting at once do not overwrite each other.
+        const { data, error } = await supabase.rpc('vv_chat_toggle_reaction', { p_message_id: id, p_user_id: chat.userId, p_emoji: emoji });
+        if (error) { chatError('reaction', error); return; }
+        chat.messages.set(id, { ...chat.messages.get(id), reactions: data || {} });
+        refreshChat();
+        return;
+      }
+      const users = new Set(m.reactions[emoji] || []);
+      users.has(chat.userId) ? users.delete(chat.userId) : users.add(chat.userId);
+      const reactions = { ...m.reactions, [emoji]: [...users] };
+      if (!users.size) delete reactions[emoji];
+      await updateMessage(m, { reactions });
+    }
+
+    async function createConversation(channel) {
+      if (chat.remote) {
+        const { error } = await supabase.from('vv_chat_channels')
+          .upsert(toChannelRow(channel), { onConflict: 'id', ignoreDuplicates: true });
+        if (error) { chatError('create', error); return; }
+      }
+      if (!getChannel(channel.id)) chat.channels.push(channel);
+      chat.creating = false;
+      saveLocalChat();
+      openConversation(channel.id);
+    }
+
+    function openConversation(id) {
+      Object.assign(chat, { activeId: id, replyTo: null, editingId: null, search: '', showPinned: false, pickerFor: null, creating: false, mobileOpen: true });
+      refreshChat(true);
+      if (chat.remote) syncChat(false);
+    }
+
+    function openDirectMessage(otherId) {
+      const members = [chat.userId, otherId].sort();
+      const id = 'dm_' + members.join('__');
+      if (getChannel(id)) openConversation(id);
+      else createConversation({ id, name: 'dm', type: 'dm', members, announceOnly: false, createdBy: chat.userId });
+    }
+
+    async function loadOlder() {
+      const id = chat.activeId;
+      const oldest = channelMessages(id)[0];
+      if (!oldest) return;
+      const { data, error } = await supabase.from('vv_chat_messages').select('*').eq('channel_id', id)
+        .lt('created_at', oldest.createdAt).order('created_at', { ascending: false }).limit(CHAT_PAGE);
+      if (error) { chatError('history', error); return; }
+      data.forEach(r => chat.messages.set(r.id, fromMsgRow(r)));
+      if (data.length < CHAT_PAGE) chat.hasOlder.delete(id);
+      refreshChat();
+    }
+
+    // ---------- rendering ----------
+    function renderChat() {
+      return `<div id="vv-chat-root" class="h-[calc(100vh-6rem)] sm:h-[calc(100vh-7rem)] lg:h-[calc(100vh-8rem)] min-h-[420px] flex bg-[#0B1120] border border-slate-800 rounded-2xl overflow-hidden">
+        <div class="m-auto text-xs text-slate-400">Loading chat...</div></div>`;
+    }
+
+    function formatMessageText(text) {
+      // Split before escaping so links and mentions never inject markup.
+      return text.split(/(https?:\/\/[^\s<>"']+|@[a-zA-Z0-9_]+)/g).map((part, i) => {
+        const safe = escapeHtml(part);
+        if (i % 2 === 0) return safe;
+        if (part.startsWith('http')) return `<a href="${safe}" target="_blank" rel="noopener noreferrer" class="text-cyan-400 underline break-all">${safe}</a>`;
+        const name = part.slice(1).toLowerCase();
+        const known = name === 'everyone' || portalData.users.some(u => u.username.toLowerCase() === name);
+        return known ? `<span class="px-1 rounded bg-orange-500/20 text-orange-300 font-semibold">${safe}</span>` : safe;
+      }).join('');
+    }
+
+    const chatPreview = m => !m ? 'Message unavailable' : m.deleted ? 'Message deleted' : (m.content || m.fileName || 'Attachment').slice(0, 80);
+
+    function renderConversationItem(c) {
+      const unread = unreadCount(c.id);
+      const other = c.type === 'dm' ? c.members.find(id => id !== chat.userId) : null;
+      const icon = c.type === 'channel' ? (c.announceOnly ? '📢' : '#') : c.type === 'group' ? '👥' : '';
+      return `<button data-c="open" data-id="${escapeHtml(c.id)}" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-left ${chat.activeId === c.id ? 'bg-orange-500/15 text-white' : 'text-slate-400 hover:bg-slate-900 hover:text-white'}">
+        ${other ? `<span class="w-2 h-2 rounded-full ${chat.online.has(other) ? 'bg-emerald-500' : 'bg-slate-700'}"></span>` : `<span class="w-4 text-center">${icon}</span>`}
+        <span class="flex-1 truncate ${unread ? 'font-bold text-white' : ''}">${escapeHtml(channelTitle(c))}</span>
+        ${unread ? `<span class="px-1.5 rounded-full bg-red-500 text-white text-[10px] font-bold">${unread > 99 ? '99+' : unread}</span>` : ''}
+      </button>`;
+    }
+
+    function renderSidebarList() {
+      const visible = chat.channels.filter(canSeeChannel);
+      const heading = t => `<div class="px-2.5 pt-3 pb-1 text-[10px] font-bold tracking-[0.2em] text-slate-500 uppercase">${t}</div>`;
+      const people = portalData.users.filter(u => u.id !== chat.userId && u.status === 'Active');
+      const dmFor = id => visible.find(c => c.type === 'dm' && c.members.includes(id));
+      return heading('Channels') + visible.filter(c => c.type === 'channel').map(renderConversationItem).join('')
+        + heading('Groups') + visible.filter(c => c.type === 'group').map(renderConversationItem).join('')
+        + `<button data-c="new-group" class="w-full px-2.5 py-2 text-left text-xs text-cyan-400 hover:underline">+ New group</button>`
+        + heading('Direct messages') + people.map(u => dmFor(u.id) ? renderConversationItem(dmFor(u.id)) :
+          `<button data-c="dm" data-id="${escapeHtml(u.id)}" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-left text-slate-400 hover:bg-slate-900 hover:text-white">
+            <span class="w-2 h-2 rounded-full ${chat.online.has(u.id) ? 'bg-emerald-500' : 'bg-slate-700'}"></span><span class="truncate">${escapeHtml(u.name)}</span></button>`).join('');
+    }
+
+    function renderMessage(m, c, prev) {
+      const mine = m.senderId === chat.userId;
+      const day = new Date(m.createdAt).toDateString();
+      const divider = !prev || new Date(prev.createdAt).toDateString() !== day
+        ? `<div class="text-center text-[10px] text-slate-500 py-2">${formatDate(m.createdAt)}</div>` : '';
+      const btn = (act, label) => `<button data-c="${act}" data-id="${escapeHtml(m.id)}" class="text-[11px] text-slate-500 hover:text-orange-400">${label}</button>`;
+      const quoted = m.replyTo ? chat.messages.get(m.replyTo) : null;
+      const isImage = /^image\/(png|jpe?g|gif|webp)$/.test(m.fileType || '');
+      const url = /^https:\/\//.test(m.fileUrl || '') ? escapeHtml(m.fileUrl) : '';
+      const seenBy = mine && channelMessages(c.id).at(-1)?.id === m.id
+        ? [...chat.reads].filter(([k, at]) => k.endsWith('|' + c.id) && !k.startsWith(chat.userId + '|') && new Date(at) >= new Date(m.createdAt)).map(([k]) => chatName(k.split('|')[0])) : [];
+      const reactions = Object.entries(m.reactions || {}).filter(([, ids]) => ids.length).map(([emoji, ids]) =>
+        `<button data-c="react" data-id="${escapeHtml(m.id)}" data-emoji="${escapeHtml(emoji)}" title="${escapeHtml(ids.map(chatName).join(', '))}" class="px-2 py-0.5 rounded-full text-[11px] border ${ids.includes(chat.userId) ? 'border-orange-500/60 bg-orange-500/15' : 'border-slate-700 bg-slate-900'}">${escapeHtml(emoji)} ${ids.length}</button>`).join('');
+      return `${divider}
+        <div class="flex gap-2.5 px-2 py-1.5 rounded-xl hover:bg-slate-900/60 ${!m.deleted && !mine && mentionsUser(m.content, getCurrentUser()) ? 'border-l-2 border-orange-500 bg-orange-500/5' : ''}">
+          <div class="w-8 h-8 shrink-0 rounded-lg bg-gradient-to-br ${mine ? 'from-orange-500 to-red-600' : 'from-cyan-500 to-blue-600'} flex items-center justify-center text-white text-xs font-bold">${escapeHtml(chatName(m.senderId).charAt(0).toUpperCase())}</div>
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-baseline gap-x-2">
+              <span class="text-xs font-semibold text-white">${escapeHtml(chatName(m.senderId))}</span>
+              <span class="text-[10px] text-slate-500">${new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${m.editedAt && !m.deleted ? ' (edited)' : ''}${m.pinned ? ' 📌' : ''}</span>
+            </div>
+            ${m.replyTo ? `<div class="mt-1 pl-2 border-l-2 border-slate-600 text-[11px] text-slate-400 truncate">${escapeHtml(quoted ? chatName(quoted.senderId) + ': ' : '')}${escapeHtml(chatPreview(quoted))}</div>` : ''}
+            ${m.deleted ? `<div class="text-xs italic text-slate-500">Message deleted</div>` : `
+              ${m.content ? `<div class="text-sm text-slate-200 whitespace-pre-wrap break-words">${formatMessageText(m.content)}</div>` : ''}
+              ${url ? (isImage ? `<a href="${url}" target="_blank" rel="noopener noreferrer"><img src="${url}" alt="${escapeHtml(m.fileName)}" class="mt-1 max-h-56 max-w-full rounded-lg border border-slate-800"></a>`
+                : `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mt-1 inline-block px-3 py-2 rounded-lg border border-slate-700 text-xs text-cyan-400">📎 ${escapeHtml(m.fileName)}</a>`) : ''}
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
+                ${reactions}
+                ${btn('picker', 'React')}
+                ${canPostIn(c) ? btn('reply', 'Reply') : ''}
+                ${c.type !== 'channel' || canModerate() ? btn('pin', m.pinned ? 'Unpin' : 'Pin') : ''}
+                ${mine && canPostIn(c) ? btn('edit', 'Edit') : ''}
+                ${mine || (c.type === 'channel' && canModerate()) ? btn('delete', 'Delete') : ''}
+              </div>
+              ${chat.pickerFor === m.id ? `<div class="flex gap-1 mt-1">${CHAT_EMOJIS.map(e => `<button data-c="react" data-id="${escapeHtml(m.id)}" data-emoji="${e}" class="w-8 h-8 rounded-lg bg-slate-900 border border-slate-700 hover:border-orange-500">${e}</button>`).join('')}</div>` : ''}
+            `}
+            ${seenBy.length ? `<div class="text-[10px] text-slate-500 mt-0.5">Seen by ${escapeHtml(seenBy.join(', '))}</div>` : ''}
+          </div>
+        </div>`;
+    }
+
+    function renderMessageList(c) {
+      const all = channelMessages(c.id);
+      const q = chat.search.trim().toLowerCase();
+      let list = all;
+      if (chat.showPinned) list = list.filter(m => m.pinned && !m.deleted);
+      if (q) list = list.filter(m => !m.deleted && (m.content + ' ' + (m.fileName || '')).toLowerCase().includes(q));
+      const older = chat.hasOlder.has(c.id) ? `<button data-c="older" class="block mx-auto text-[11px] text-cyan-400 hover:underline py-2">Load older messages</button>` : '';
+      if (!list.length) return older + `<div class="h-full flex items-center justify-center text-xs text-slate-500">${q ? 'No matches in loaded messages.' : chat.showPinned ? 'No pinned messages.' : 'No messages yet. Say hello.'}</div>`;
+      return older + list.map((m, i) => renderMessage(m, c, list[i - 1])).join('');
+    }
+
+    function mountChatFrame(root) {
+      root.innerHTML = `
+        <div id="vvc-side" class="w-full md:w-60 shrink-0 md:border-r border-slate-800 flex-col">
+          <div class="px-4 py-3 border-b border-slate-800 font-display font-bold text-white text-sm">Team Chat</div>
+          <div id="vvc-list" class="flex-1 overflow-y-auto px-2 pb-3"></div>
+        </div>
+        <div id="vvc-main" class="flex-1 min-w-0 flex-col">
+          <div id="vvc-head" class="px-3 py-2.5 border-b border-slate-800 flex flex-wrap items-center gap-2">
+            <button data-c="back" class="md:hidden text-slate-300 text-lg px-1" aria-label="Back to conversations">←</button>
+            <div class="flex-1 min-w-0"><div id="vvc-title" class="text-sm font-bold text-white truncate"></div><div id="vvc-sub" class="text-[11px] text-slate-500 truncate"></div></div>
+            <button data-c="pinned" id="vvc-pinned" class="text-xs px-2.5 py-1.5 rounded-lg border"></button>
+            <input id="vvc-search" type="search" placeholder="Search messages" class="w-full sm:w-44 bg-[#060913] border border-slate-800 focus:border-orange-500 rounded-lg px-3 py-1.5 text-xs text-white outline-none">
+          </div>
+          <div id="vvc-banner" class="hidden px-3 py-2 text-[11px] bg-orange-500/10 text-orange-300 border-b border-orange-500/30">Local mode: messages stay in this browser and are not sent to teammates. Run the chat setup SQL in Supabase to enable team chat.</div>
+          <div id="vvc-messages" class="flex-1 overflow-y-auto p-2"></div>
+          <div id="vvc-typing" class="h-4 px-4 text-[11px] text-slate-500"></div>
+          <div id="vvc-context" class="px-3 text-[11px] text-slate-400"></div>
+          <div id="vvc-composer" class="p-3 border-t border-slate-800 flex items-end gap-2">
+            <label id="vvc-attach" class="p-2.5 rounded-xl bg-slate-900 border border-slate-700 cursor-pointer text-sm" title="Attach file (max 10 MB)">📎<input id="vvc-file" type="file" class="hidden"></label>
+            <textarea id="vvc-input" rows="2" maxlength="${CHAT_MAX_LEN}" placeholder="Write a message. Use @username to mention." class="flex-1 min-w-0 resize-none bg-[#060913] border border-slate-800 focus:border-orange-500 rounded-xl px-3 py-2 text-sm text-white outline-none"></textarea>
+            <button data-c="send" class="vv-btn-primary text-white text-xs font-semibold px-4 py-3 rounded-xl">Send</button>
+          </div>
+          <div id="vvc-readonly" class="hidden p-4 border-t border-slate-800 text-center text-xs text-slate-500">Only people who manage announcements can post here.</div>
+        </div>
+        <div id="vvc-dialog"></div>`;
+      bindChatEvents(root);
+      root.dataset.mounted = '1';
+    }
+
+    function paintTyping() {
+      const el = document.getElementById('vvc-typing');
+      if (!el) return;
+      const names = [...chat.typing].filter(([k, until]) => k.startsWith(chat.activeId + '|') && until > Date.now()).map(([k]) => chatName(k.split('|')[1]));
+      el.textContent = names.length ? `${names.join(', ')} ${names.length > 1 ? 'are' : 'is'} typing...` : '';
+    }
+
+    function paintNavBadge() {
+      const n = totalUnread();
+      document.querySelectorAll('[data-nav="chat"]').forEach(btn => {
+        btn.classList.add('relative');
+        let badge = btn.querySelector('.vv-chat-badge');
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'vv-chat-badge absolute right-2 top-1 px-1.5 rounded-full bg-red-500 text-white text-[10px] font-bold';
+          btn.appendChild(badge);
+        }
+        badge.textContent = n > 99 ? '99+' : n;
+        badge.style.display = n ? '' : 'none';
+      });
+    }
+
+    // Updates only the chat area, so the message box keeps its text and focus.
+    function refreshChat(forceBottom = false) {
+      const root = document.getElementById('vv-chat-root');
+      if (!root || !chat.ready) { if (chat.ready) paintNavBadge(); return; }
+      const fresh = !root.dataset.mounted;
+      if (fresh) mountChatFrame(root);
+      const $ = id => root.querySelector('#' + id);
+      let c = getChannel(chat.activeId);
+      if (!c || !canSeeChannel(c)) { chat.activeId = 'ch_general'; c = getChannel(chat.activeId); }
+      if (!c) return;
+
+      const box = $('vvc-messages');
+      const switched = box.dataset.channel !== c.id;
+      const stick = forceBottom || fresh || switched || box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      const oldTop = box.scrollTop;
+      const wide = window.matchMedia('(min-width: 768px)').matches;
+      const showMain = wide || chat.mobileOpen;
+      if (showMain && !document.hidden && !chat.search && !chat.showPinned && stick) markRead(c.id);
+
+      $('vvc-side').className = `${chat.mobileOpen ? 'hidden' : 'flex'} md:flex w-full md:w-60 shrink-0 md:border-r border-slate-800 flex-col`;
+      $('vvc-main').className = `${chat.mobileOpen ? 'flex' : 'hidden'} md:flex flex-1 min-w-0 flex-col`;
+      $('vvc-list').innerHTML = renderSidebarList();
+      $('vvc-title').textContent = (c.type === 'channel' ? '# ' : '') + channelTitle(c);
+      const other = c.type === 'dm' ? c.members.find(id => id !== chat.userId) : null;
+      $('vvc-sub').textContent = c.type === 'group' ? c.members.map(chatName).join(', ')
+        : other ? (chat.online.has(other) ? 'Online' : chat.remote ? 'Offline' : '')
+        : c.announceOnly ? 'Company announcements' : 'Open to all staff';
+      const pins = channelMessages(c.id).filter(m => m.pinned && !m.deleted).length;
+      $('vvc-pinned').textContent = chat.showPinned ? 'Show all' : `📌 ${pins}`;
+      $('vvc-pinned').className = `text-xs px-2.5 py-1.5 rounded-lg border ${chat.showPinned ? 'border-orange-500 text-orange-300' : 'border-slate-700 text-slate-300'}`;
+      if ($('vvc-search').value !== chat.search) $('vvc-search').value = chat.search;
+      $('vvc-banner').classList.toggle('hidden', chat.remote);
+
+      // Skip identical redraws so polling does not reload images or break text selection.
+      const html = renderMessageList(c);
+      if (switched || box._html !== html) {
+        box.innerHTML = html;
+        box._html = html;
+        box.dataset.channel = c.id;
+        box.scrollTop = stick ? box.scrollHeight : oldTop;
+      }
+
+      const input = $('vvc-input');
+      const draft = chat.drafts[c.id] || '';
+      if (input.value !== draft) input.value = draft;
+      $('vvc-composer').classList.toggle('hidden', !canPostIn(c));
+      $('vvc-readonly').classList.toggle('hidden', canPostIn(c));
+      $('vvc-attach').classList.toggle('hidden', !chat.remote || Boolean(chat.editingId));
+      const target = chat.messages.get(chat.editingId || chat.replyTo);
+      $('vvc-context').innerHTML = target ? `<div class="flex items-center gap-2 py-1"><span class="flex-1 truncate">${chat.editingId ? 'Editing' : 'Replying to ' + escapeHtml(chatName(target.senderId))}: ${escapeHtml(chatPreview(target))}</span><button data-c="cancel" class="text-red-400">Cancel</button></div>` : '';
+
+      // Keep the group form intact while live updates arrive.
+      const dialog = $('vvc-dialog');
+      if (!chat.creating) dialog.innerHTML = '';
+      else if (!dialog.firstElementChild) dialog.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+          <div class="w-full max-w-sm bg-[#0B1120] border border-slate-800 rounded-2xl p-5 space-y-3">
+            <h2 class="font-display font-bold text-white">New group</h2>
+            <input id="vvc-group-name" maxlength="40" placeholder="Group name" class="w-full bg-[#060913] border border-slate-800 rounded-xl px-3 py-2 text-sm text-white outline-none">
+            <div class="max-h-48 overflow-y-auto space-y-1">${portalData.users.filter(u => u.id !== chat.userId && u.status === 'Active').map(u => `<label class="flex items-center gap-2 text-xs text-slate-300 py-1"><input type="checkbox" value="${escapeHtml(u.id)}"> ${escapeHtml(u.name)}</label>`).join('')}</div>
+            <div class="flex justify-end gap-2"><button data-c="close-group" class="px-4 py-2 rounded-xl border border-slate-700 text-xs text-slate-300">Cancel</button><button data-c="create-group" class="vv-btn-primary px-4 py-2 rounded-xl text-xs font-semibold text-white">Create group</button></div>
+          </div>
+        </div>`;
+      paintTyping();
+      paintNavBadge();
+    }
+
+    function bindChatEvents(root) {
+      root.addEventListener('click', e => {
+        const el = e.target.closest('[data-c]');
+        if (!el) return;
+        const { c: action, id, emoji } = el.dataset;
+        const m = id ? chat.messages.get(id) : null;
+        const input = root.querySelector('#vvc-input');
+        if (action === 'open') openConversation(id);
+        else if (action === 'dm') openDirectMessage(id);
+        else if (action === 'send') sendMessage();
+        else if (action === 'older') loadOlder();
+        else if (action === 'react') toggleReaction(id, emoji);
+        else if (action === 'delete' && m) {
+          if (confirm('Delete this message?')) {
+            if (chat.editingId === id) { chat.editingId = null; chat.drafts[m.channelId] = ''; }
+            updateMessage(m, { deleted: true, content: '', pinned: false, fileUrl: null, fileName: null, fileType: null, reactions: {} });
+          }
+        } else if (action === 'pin' && m) updateMessage(m, { pinned: !m.pinned });
+        else {
+          if (action === 'back') chat.mobileOpen = false;
+          if (action === 'pinned') chat.showPinned = !chat.showPinned;
+          if (action === 'picker') chat.pickerFor = chat.pickerFor === id ? null : id;
+          if (action === 'reply') {
+            if (chat.editingId) chat.drafts[chat.activeId] = '';
+            chat.replyTo = id; chat.editingId = null;
+          }
+          if (action === 'edit' && m) { chat.editingId = id; chat.replyTo = null; chat.drafts[m.channelId] = m.content; }
+          if (action === 'cancel') { if (chat.editingId) chat.drafts[chat.activeId] = ''; chat.editingId = chat.replyTo = null; }
+          if (action === 'new-group') chat.creating = true;
+          if (action === 'close-group') chat.creating = false;
+          if (action === 'create-group') {
+            const name = root.querySelector('#vvc-group-name').value.trim();
+            const picked = [...root.querySelectorAll('#vvc-dialog input[type="checkbox"]:checked')].map(x => x.value);
+            if (!name || !picked.length) { showToast('Enter a name and pick at least one member.', 'warning'); return; }
+            createConversation({ id: 'grp_' + crypto.randomUUID(), name, type: 'group', members: [chat.userId, ...picked], announceOnly: false, createdBy: chat.userId });
+            return;
+          }
+          refreshChat();
+          if (action === 'reply' || action === 'edit') input.focus();
+        }
+      });
+      root.addEventListener('input', e => {
+        if (e.target.id === 'vvc-input') {
+          chat.drafts[chat.activeId] = e.target.value;
+          if (chat.live && Date.now() - chat.lastTypingSent > 1500) {
+            chat.lastTypingSent = Date.now();
+            chat.live.send({ type: 'broadcast', event: 'typing', payload: { userId: chat.userId, channelId: chat.activeId } });
+          }
+        }
+        if (e.target.id === 'vvc-search') { chat.search = e.target.value; refreshChat(); }
+      });
+      root.addEventListener('keydown', e => {
+        if (e.target.id === 'vvc-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
+      });
+      root.addEventListener('change', e => {
+        if (e.target.id !== 'vvc-file') return;
+        const file = e.target.files[0];
+        e.target.value = '';
+        if (file) sendMessage(file);
+      });
+    }
+
+    // Keep open tabs in step while in local mode.
+    window.addEventListener('storage', e => {
+      if (e.key === CHAT_LOCAL_KEY && chat.ready && !chat.remote) { loadLocalChat(); refreshChat(); }
+    });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && chat.ready) refreshChat(); });
+
+    // =========================================================================
     // EVENT BINDINGS
     // =========================================================================
     function bindEvents() {
@@ -1943,18 +2676,7 @@
         e.preventDefault();
         const uname = document.getElementById('login-username').value.trim().toLowerCase();
         const pass = document.getElementById('login-password').value;
-        // Always check against the latest account data in the cloud (not a stale copy in this tab)
-        if (supabase && supabaseOnline) {
-          try {
-            const { data: fresh } = await supabase.from('vv_users').select('*').eq('username', uname).maybeSingle();
-            if (fresh) {
-              const fu = mapRemoteUser(fresh);
-              const i = portalData.users.findIndex(u => u.id === fu.id);
-              if (i >= 0) portalData.users[i] = fu; else portalData.users.push(fu);
-              syncedRows['vv_users:' + fu.id] = JSON.stringify(userToRow(fu));
-            }
-          } catch (er) { console.warn('Login refresh warning:', er); }
-        }
+        await refreshUsers();
         const user = portalData.users.find(u => u.username.toLowerCase() === uname);
         if (!user || user.status !== 'Active' || (await hashPassword(pass)) !== user.passwordHash) {
           showToast('Invalid credentials.', 'error');
@@ -1962,8 +2684,8 @@
         }
         uiState.currentUserId = user.id;
         const remember = document.getElementById('login-remember')?.checked;
-        try { localStorage.setItem('vv_last_username', user.username); } catch (er) {}
         try {
+          localStorage.setItem('vv_last_username', user.username);
           sessionStorage.removeItem('vv_active_session');
           localStorage.removeItem('vv_session');
           if (remember) localStorage.setItem('vv_session', JSON.stringify({ id: user.id, exp: Date.now() + SESSION_DAYS * 24 * 3600 * 1000 }));
@@ -2002,17 +2724,10 @@
         const p2 = document.getElementById('first-confirm-pass').value;
         const email = document.getElementById('first-recovery-email').value.trim();
         if (p1 !== p2) { showToast('Passwords do not match.', 'error'); return; }
-        const prev = { h: user.passwordHash, m: user.mustChangePassword, e: user.recoveryEmail, t: user.lastPasswordChange };
-        user.passwordHash = await hashPassword(p1);
-        user.mustChangePassword = false;
-        user.lastPasswordChange = new Date().toISOString();
-        if (email) user.recoveryEmail = email;
-        const saved = await savePortalState();
-        if (!saved) {
-          user.passwordHash = prev.h; user.mustChangePassword = prev.m; user.recoveryEmail = prev.e; user.lastPasswordChange = prev.t;
-          showToast('Could not save your new password to the cloud. Check your connection and try again.', 'error');
-          return;
-        }
+        if (p1 === 'Visionverse 123') { showToast('Choose a password different from the default.', 'error'); return; }
+        const changes = { passwordHash: await hashPassword(p1), mustChangePassword: false, lastPasswordChange: new Date().toISOString() };
+        if (email) changes.recoveryEmail = email;
+        if (!(await saveUserFields(user.id, changes))) return;
         showToast('Password updated.', 'success');
         renderApp();
       });
@@ -2211,7 +2926,7 @@
       document.getElementById('user-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const uname = document.getElementById('nu-username').value.trim().toLowerCase();
-        portalData.users.push({
+        const newUser = {
           id: 'usr_' + Date.now(),
           username: uname,
           name: document.getElementById('nu-name').value.trim(),
@@ -2225,10 +2940,41 @@
           lastPasswordChange: new Date().toISOString(),
           createdAt: new Date().toISOString(),
           permissions: { viewMeetings: !!document.getElementById('nu-meetings')?.checked }
-        });
+        };
+        if (supabase) {
+          const { error } = await supabase.from('vv_users').insert(toUserRow(newUser));
+          if (error) { showToast('Account NOT created: ' + error.message, 'error'); return; }
+        }
+        portalData.users.push(newUser);
         uiState.modal = null;
         await savePortalState();
         showToast('Account provisioned.', 'success');
+        renderApp();
+      });
+
+      // Security & Password page
+      document.getElementById('change-password-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const current = document.getElementById('sec-current-pass').value;
+        const p1 = document.getElementById('sec-new-pass').value;
+        const p2 = document.getElementById('sec-confirm-pass').value;
+        if (p1 !== p2) { showToast('Passwords do not match.', 'error'); return; }
+        if (p1 === 'Visionverse 123') { showToast('Choose a password different from the default.', 'error'); return; }
+        await refreshUsers();
+        const user = getCurrentUser();
+        if (!user || (await hashPassword(current)) !== user.passwordHash) { showToast('Current password is wrong.', 'error'); return; }
+        const saved = await saveUserFields(user.id, { passwordHash: await hashPassword(p1), mustChangePassword: false, lastPasswordChange: new Date().toISOString() });
+        if (!saved) return;
+        showToast('Password updated.', 'success');
+        renderApp();
+      });
+
+      // Account Settings page
+      document.getElementById('update-recovery-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const recoveryEmail = document.getElementById('settings-recovery-email').value.trim();
+        if (!(await saveUserFields(getCurrentUser().id, { recoveryEmail }))) return;
+        showToast('Settings saved.', 'success');
         renderApp();
       });
 
@@ -2256,891 +3002,13 @@
         const p2 = document.getElementById('fp-confirm-pass').value;
         if (p1 !== p2) { showToast('Passwords do not match.', 'error'); return; }
         const u = portalData.users.find(x => x.username === uiState.fpUsername);
-        const prevH = u.passwordHash, prevM = u.mustChangePassword, prevT = u.lastPasswordChange;
-        u.passwordHash = await hashPassword(p1);
-        u.mustChangePassword = false;
-        u.lastPasswordChange = new Date().toISOString();
-        const saved = await savePortalState();
-        if (!saved) {
-          u.passwordHash = prevH; u.mustChangePassword = prevM; u.lastPasswordChange = prevT;
-          showToast('Could not save the new password to the cloud. Check your connection and try again.', 'error');
-          return;
-        }
+        const saved = await saveUserFields(u.id, { passwordHash: await hashPassword(p1), mustChangePassword: false, lastPasswordChange: new Date().toISOString() });
+        if (!saved) return;
         uiState.modal = null;
         showToast('Password reset successfully.', 'success');
         renderApp();
       });
     }
-
-    // =========================================================================
-    // TEAM CHAT (realtime, channels, replies, reactions, pins, files, mentions)
-    // =========================================================================
-    const CHAT_BUCKET = 'visionverse-docs';
-    const CHAT_PAGE = 50;
-    const CHAT_MAX_LEN = 2000;
-    const CHAT_MAX_FILE = 3 * 1024 * 1024;
-    const CHAT_REACTIONS = ['👍', '❤️', '😂', '🎉', '👀', '✅'];
-    const CHAT_EMOJIS = ['😀', '😂', '😍', '🥳', '😎', '🤔', '😭', '🔥', '💯', '🙏', '👏', '🚀'];
-    // Change maxLevel to control who can see a channel (1 = CEO ... 6 = Assistant Supervisor)
-    const CHAT_CHANNELS = [
-      { id: 'general', label: 'General', icon: 'hash', maxLevel: 99, desc: 'Everyone on the portal' },
-      { id: 'directors', label: 'Directors', icon: 'briefcase', maxLevel: 4, desc: 'CEO and directors only' },
-      { id: 'executive', label: 'Executive', icon: 'crown', maxLevel: 2, desc: 'CEO and Executive Director only' }
-    ];
-
-    const chat = {
-      started: false, userId: null, rt: null, rtOk: false, poll: null, tick: null,
-      messages: {}, loaded: {}, hasMore: {}, active: 'general',
-      lastRead: {}, unread: {}, replyTo: null, editing: null, search: '', drafts: {},
-      pendingFile: null, pins: false, online: {}, typing: {}, lastTypingSent: 0,
-      mention: null, error: null, sending: false, sound: true, baseTitle: document.title
-    };
-    try { chat.sound = localStorage.getItem('vv_chat_sound') !== 'off'; } catch (e) {}
-
-    function chatChannelsFor(u) { return CHAT_CHANNELS.filter(c => u.level <= c.maxLevel); }
-    function chatCanSee(u, chId) { const c = CHAT_CHANNELS.find(x => x.id === chId); return !!c && u.level <= c.maxLevel; }
-    function chatMembers(chId) {
-      const c = CHAT_CHANNELS.find(x => x.id === chId);
-      if (!c) return [];
-      return portalData.users.filter(u => u.status === 'Active' && u.level <= c.maxLevel).sort((a, b) => a.level - b.level);
-    }
-    function chatCanPin(u) { return isCEO(u) || u.level <= 4; }
-    function chatIsOnline(uid) { return !!(chat.online[uid] && chat.online[uid].length); }
-    function chatSaveRead() { try { localStorage.setItem('vv_chat_read_' + chat.userId, JSON.stringify(chat.lastRead)); } catch (e) {} }
-    function chatHue(str) { let h = 0; for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) % 360; return h; }
-    function chatSnippet(m) { return m.deleted ? 'Deleted message' : (m.body || m.attName || 'Attachment').replace(/\s+/g, ' ').slice(0, 80); }
-
-    function chatNorm(r) {
-      return {
-        id: r.id, channel: r.channel, senderId: r.sender_id, senderName: r.sender_name || 'Unknown', senderPos: r.sender_position || '',
-        body: r.body || '', replyTo: r.reply_to || null, attUrl: r.attachment_url || null, attName: r.attachment_name || null,
-        attType: r.attachment_type || null, pinned: !!r.pinned, edited: !!r.edited, deleted: !!r.deleted,
-        reactions: r.reactions || {}, ts: Date.parse(r.created_at)
-      };
-    }
-    function chatToRow(m) {
-      return {
-        id: m.id, channel: m.channel, sender_id: m.senderId, sender_name: m.senderName, sender_position: m.senderPos,
-        body: m.body, reply_to: m.replyTo, attachment_url: m.attUrl, attachment_name: m.attName, attachment_type: m.attType,
-        pinned: m.pinned, edited: m.edited, deleted: m.deleted, reactions: m.reactions, created_at: new Date(m.ts).toISOString()
-      };
-    }
-    function chatUpsertNorm(chId, msgs) {
-      const arr = chat.messages[chId] || (chat.messages[chId] = []);
-      const added = [];
-      msgs.forEach(m => {
-        const i = arr.findIndex(x => x.id === m.id);
-        if (i >= 0) arr[i] = m; else { arr.push(m); added.push(m); }
-      });
-      arr.sort((a, b) => a.ts - b.ts);
-      return added;
-    }
-    function chatUpsertMany(chId, rows) { return chatUpsertNorm(chId, rows.map(chatNorm)); }
-
-    function chatHandleError(error) {
-      console.error('Chat error:', error);
-      chat.error = error;
-      chatRenderBanner();
-    }
-
-    async function chatLoadChannel(chId, older) {
-      if (!supabase) return;
-      let q = supabase.from('vv_chat_messages').select('*').eq('channel', chId).order('created_at', { ascending: false }).limit(CHAT_PAGE);
-      if (older && chat.messages[chId] && chat.messages[chId].length) q = q.lt('created_at', new Date(chat.messages[chId][0].ts).toISOString());
-      const { data, error } = await q;
-      if (error) { chatHandleError(error); return; }
-      chat.error = null;
-      chat.hasMore[chId] = (data || []).length === CHAT_PAGE;
-      chat.loaded[chId] = true;
-      chatUpsertMany(chId, (data || []).reverse());
-    }
-
-    function chatRecalcUnread() {
-      const u = getCurrentUser();
-      if (!u) return;
-      chatChannelsFor(u).forEach(c => {
-        const last = chat.lastRead[c.id] || 0;
-        chat.unread[c.id] = (chat.messages[c.id] || []).filter(m => m.ts > last && m.senderId !== u.id && !m.deleted).length;
-      });
-    }
-    function chatTotalUnread() { return Object.values(chat.unread).reduce((a, b) => a + b, 0); }
-    function chatBadgeHtml() {
-      const n = chatTotalUnread();
-      return `<span class="chat-nav-badge ${n ? '' : 'hidden'} min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">${n > 99 ? '99+' : n}</span>`;
-    }
-    function chatUpdateBadge() {
-      const n = chatTotalUnread();
-      document.querySelectorAll('.chat-nav-badge').forEach(el => {
-        el.textContent = n > 99 ? '99+' : n;
-        el.classList.toggle('hidden', !n);
-      });
-      document.title = n ? `(${n}) ${chat.baseTitle}` : chat.baseTitle;
-      chatRenderChannels();
-    }
-    function chatMarkRead(chId) {
-      const arr = chat.messages[chId] || [];
-      const latest = arr.length ? arr[arr.length - 1].ts : 0;
-      if ((chat.lastRead[chId] || 0) < latest) { chat.lastRead[chId] = latest; chatSaveRead(); }
-      chatRecalcUnread();
-      chatUpdateBadge();
-    }
-    function chatViewing(chId) {
-      return uiState.activeTab === 'chat' && chat.active === chId && document.visibilityState === 'visible' && !!document.getElementById('chat-root');
-    }
-    function chatBeep() {
-      if (!chat.sound) return;
-      try {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return;
-        chat._ac = chat._ac || new Ctx();
-        const o = chat._ac.createOscillator(), g = chat._ac.createGain();
-        o.type = 'sine'; o.frequency.value = 880;
-        g.gain.setValueAtTime(0.0001, chat._ac.currentTime);
-        g.gain.exponentialRampToValueAtTime(0.12, chat._ac.currentTime + 0.02);
-        g.gain.exponentialRampToValueAtTime(0.0001, chat._ac.currentTime + 0.25);
-        o.connect(g); g.connect(chat._ac.destination);
-        o.start(); o.stop(chat._ac.currentTime + 0.26);
-      } catch (e) {}
-    }
-    function chatMentionsMe(m, me) {
-      if (!m.body) return false;
-      return new RegExp('(^|\\s)@(' + me.username.replace(/[^a-z0-9_]/gi, '') + '|all)\\b', 'i').test(m.body);
-    }
-
-    function chatIncoming(m) {
-      const me = getCurrentUser();
-      if (!me || m.senderId === me.id) return;
-      if (chatViewing(m.channel)) return; // markRead handled by caller
-      chatBeep();
-      if (chatMentionsMe(m, me)) showToast(`${m.senderName} mentioned you in #${m.channel}`, 'warning');
-    }
-
-    function chatAfterChange(chId, opts) {
-      const me = getCurrentUser();
-      if (!me) return;
-      chatRecalcUnread();
-      if (chatViewing(chId)) { chatMarkRead(chId); } else { chatUpdateBadge(); }
-      if (document.getElementById('chat-root') && chat.active === chId) {
-        chatRenderMsgs(opts || { auto: true });
-        chatRenderPins();
-      }
-    }
-
-    function chatOnChange(payload) {
-      const me = getCurrentUser();
-      if (!me) return;
-      if (payload.eventType === 'DELETE') {
-        const id = payload.old && payload.old.id;
-        if (!id) return;
-        Object.keys(chat.messages).forEach(ch => {
-          const i = chat.messages[ch].findIndex(x => x.id === id);
-          if (i >= 0) { chat.messages[ch].splice(i, 1); chatAfterChange(ch, { auto: false }); }
-        });
-        return;
-      }
-      const row = payload.new;
-      if (!row || !row.id || !chatCanSee(me, row.channel)) return;
-      const added = chatUpsertMany(row.channel, [row]);
-      if (added.length) chatIncoming(added[0]);
-      chatAfterChange(row.channel);
-    }
-
-    function chatOnTyping(p) {
-      const me = getCurrentUser();
-      if (!p || !me || p.userId === me.id) return;
-      (chat.typing[p.channel] = chat.typing[p.channel] || {})[p.userId] = { name: p.name, at: Date.now() };
-      chatRenderTyping();
-    }
-
-    function chatSubscribe(user) {
-      if (!supabase) return;
-      try {
-        const ch = supabase.channel('vv-chat', { config: { presence: { key: user.id } } });
-        ch.on('postgres_changes', { event: '*', schema: 'public', table: 'vv_chat_messages' }, chatOnChange)
-          .on('broadcast', { event: 'typing' }, ({ payload }) => chatOnTyping(payload))
-          .on('presence', { event: 'sync' }, () => { chat.online = ch.presenceState(); chatRenderMembers(); chatRenderHead(); })
-          .subscribe(async (status) => {
-            chat.rtOk = status === 'SUBSCRIBED';
-            if (status === 'SUBSCRIBED') { try { await ch.track({ userId: user.id, name: user.name }); } catch (e) {} }
-            chatRenderStatus();
-          });
-        chat.rt = ch;
-      } catch (e) { console.warn('Chat realtime warning:', e); }
-      chat.poll = setInterval(chatPoll, 8000);
-    }
-
-    async function chatPoll() {
-      const me = getCurrentUser();
-      if (!chat.started || !me || chat.rtOk || document.visibilityState !== 'visible' || !supabase) return;
-      for (const c of chatChannelsFor(me)) {
-        const { data, error } = await supabase.from('vv_chat_messages').select('*').eq('channel', c.id).order('created_at', { ascending: false }).limit(30);
-        if (error) { chatHandleError(error); return; }
-        const added = chatUpsertMany(c.id, (data || []).reverse());
-        added.forEach(chatIncoming);
-        chatAfterChange(c.id);
-      }
-    }
-
-    function chatTick() {
-      let changed = false;
-      Object.keys(chat.typing).forEach(ch => {
-        Object.keys(chat.typing[ch]).forEach(uid => {
-          if (Date.now() - chat.typing[ch][uid].at > 4000) { delete chat.typing[ch][uid]; changed = true; }
-        });
-      });
-      if (changed) chatRenderTyping();
-    }
-
-    async function chatStart(user) {
-      if (chat.started && chat.userId === user.id) return;
-      chatStop();
-      chat.started = true;
-      chat.userId = user.id;
-      let stored = {};
-      try { stored = JSON.parse(localStorage.getItem('vv_chat_read_' + user.id) || '{}'); } catch (e) {}
-      chat.lastRead = stored;
-      const chans = chatChannelsFor(user);
-      if (!chans.some(c => c.id === chat.active)) chat.active = chans[0] ? chans[0].id : 'general';
-      if (!supabase) { chat.error = { message: 'Supabase is not connected.' }; return; }
-      chatSubscribe(user);
-      chat.tick = setInterval(chatTick, 1000);
-      await Promise.all(chans.map(c => chatLoadChannel(c.id)));
-      if (chat.userId !== user.id) return;
-      let changed = false;
-      chans.forEach(c => {
-        if (chat.lastRead[c.id] === undefined) {
-          const arr = chat.messages[c.id] || [];
-          chat.lastRead[c.id] = arr.length ? arr[arr.length - 1].ts : 0;
-          changed = true;
-        }
-      });
-      if (changed) chatSaveRead();
-      chatRecalcUnread();
-      chatUpdateBadge();
-      if (document.getElementById('chat-root')) { chatRenderAll(); chatScrollBottom(); chatMarkRead(chat.active); }
-    }
-
-    function chatStop() {
-      if (!chat.started && !chat.rt && !chat.poll && !chat.tick) return;
-      clearInterval(chat.poll); clearInterval(chat.tick);
-      try { if (chat.rt && supabase) supabase.removeChannel(chat.rt); } catch (e) {}
-      chat.rt = null; chat.rtOk = false; chat.poll = null; chat.tick = null;
-      chat.started = false; chat.userId = null;
-      chat.messages = {}; chat.loaded = {}; chat.hasMore = {}; chat.unread = {}; chat.online = {}; chat.typing = {};
-      chat.replyTo = null; chat.editing = null; chat.pendingFile = null; chat.search = ''; chat.error = null; chat.mention = null;
-      document.title = chat.baseTitle;
-    }
-
-    // ---------- Rendering ----------
-    function renderChat(user) {
-      return `
-        <div id="chat-wrap" class="space-y-4">
-          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h1 class="font-display text-2xl font-bold text-white">Team Chat</h1>
-              <p class="text-xs text-slate-400 mt-1">Private channels for the VisionVerse team. Type <span class="text-orange-400">@name</span> to mention someone.</p>
-            </div>
-            <div class="flex items-center gap-2">
-              <span id="chat-status"></span>
-              <button data-ca="sound" id="chat-sound-btn" class="px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-[11px] text-slate-300 hover:border-orange-500/40"></button>
-            </div>
-          </div>
-          <div id="chat-banner"></div>
-          <div id="chat-mobile-tabs" class="md:hidden flex gap-2 overflow-x-auto pb-1"></div>
-          <div id="chat-root" class="flex bg-[#0B1120] border border-slate-800 rounded-2xl overflow-hidden" style="height:calc(100vh - 240px);min-height:460px;">
-            <aside class="hidden md:flex w-52 shrink-0 flex-col border-r border-slate-800/80 bg-[#080d1a]">
-              <div class="px-4 py-3 text-[10px] font-bold tracking-[0.2em] text-slate-500 uppercase">Channels</div>
-              <div id="chat-channels" class="px-2 space-y-1 overflow-y-auto"></div>
-            </aside>
-            <section class="flex-1 min-w-0 flex flex-col">
-              <div class="px-4 py-3 border-b border-slate-800/80 flex items-center gap-3">
-                <div id="chat-head" class="min-w-0 flex-1"></div>
-                <button data-ca="pins" id="chat-pin-btn" class="shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] text-slate-300 hover:border-orange-500/40">
-                  <i data-lucide="pin" class="w-3.5 h-3.5"></i><span id="chat-pin-count">0</span>
-                </button>
-                <div class="relative hidden sm:block">
-                  <i data-lucide="search" class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2"></i>
-                  <input id="chat-search" type="text" placeholder="Search" class="w-36 bg-[#060913] border border-slate-800 rounded-lg pl-8 pr-2 py-1.5 text-xs text-white outline-none focus:border-orange-500/50">
-                </div>
-              </div>
-              <div id="chat-pins" class="hidden max-h-40 overflow-y-auto border-b border-slate-800/80 bg-slate-900/40"></div>
-              <div id="chat-msgs" class="flex-1 overflow-y-auto px-3 pt-5 pb-3"></div>
-              <div id="chat-typing" class="px-4 h-5 text-[11px] text-slate-400 italic"></div>
-              <div id="chat-ctx"></div>
-              <div class="relative border-t border-slate-800/80 p-3">
-                <div id="chat-mention" class="hidden absolute bottom-full left-3 mb-1 w-64 bg-[#0B1120] border border-slate-700 rounded-xl shadow-2xl z-20 overflow-hidden"></div>
-                <div id="chat-emoji" class="hidden absolute bottom-full right-3 mb-1 bg-[#0B1120] border border-slate-700 rounded-xl shadow-2xl z-20 p-2 grid grid-cols-6 gap-1"></div>
-                <div class="flex items-end gap-2">
-                  <button data-ca="attach" title="Attach a file or image" class="shrink-0 p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-orange-500/40"><i data-lucide="paperclip" class="w-4 h-4"></i></button>
-                  <input type="file" id="chat-file" class="hidden" accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv">
-                  <textarea id="chat-input" rows="1" maxlength="${CHAT_MAX_LEN}" class="flex-1 resize-none bg-[#060913] border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:border-orange-500/50" style="max-height:140px"></textarea>
-                  <button data-ca="emoji" title="Emoji" class="shrink-0 p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-base leading-none hover:border-orange-500/40">😊</button>
-                  <button data-ca="send" id="chat-send" class="shrink-0 vv-btn-primary text-white text-xs font-semibold px-4 py-3 rounded-xl flex items-center gap-1.5"><i data-lucide="send" class="w-4 h-4"></i><span class="hidden sm:inline">Send</span></button>
-                </div>
-                <div class="flex justify-between text-[10px] text-slate-500 mt-1.5">
-                  <span class="hidden sm:inline">Enter to send &bull; Shift+Enter for a new line &bull; paste images directly &bull; **bold** and \`code\` supported</span>
-                  <span id="chat-count" class="ml-auto"></span>
-                </div>
-              </div>
-            </section>
-            <aside class="hidden lg:flex w-52 shrink-0 flex-col border-l border-slate-800/80 bg-[#080d1a]">
-              <div class="px-4 py-3 text-[10px] font-bold tracking-[0.2em] text-slate-500 uppercase">Members</div>
-              <div id="chat-members" class="px-2 pb-3 space-y-0.5 overflow-y-auto"></div>
-            </aside>
-          </div>
-        </div>
-      `;
-    }
-
-    function chatRenderAll() {
-      chatRenderBanner(); chatRenderStatus(); chatRenderChannels(); chatRenderHead(); chatRenderMembers();
-      chatRenderPins(); chatRenderMsgs({ bottom: true }); chatRenderCtx(); chatRenderTyping(); chatRenderSoundBtn();
-    }
-
-    function chatRenderBanner() {
-      const el = document.getElementById('chat-banner');
-      if (!el) return;
-      if (!chat.error) { el.innerHTML = ''; return; }
-      const msg = chat.error.message || String(chat.error);
-      el.innerHTML = `
-        <div class="rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-xs text-red-200">
-          <div class="font-semibold text-red-300 mb-1">Chat database isn't ready</div>
-          <div class="text-red-200/80">${escapeHtml(msg)}</div>
-          <div class="mt-2 text-slate-300">Run <strong>chat_setup.sql</strong> once in Supabase &rarr; SQL Editor, then refresh this page.</div>
-        </div>`;
-    }
-
-    function chatRenderStatus() {
-      const el = document.getElementById('chat-status');
-      if (!el) return;
-      el.innerHTML = chat.rtOk
-        ? `<span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-[11px] text-emerald-300"><span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>Live</span>`
-        : `<span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-[11px] text-amber-300" title="Realtime is not enabled, refreshing every 8 seconds"><span class="w-2 h-2 rounded-full bg-amber-400"></span>Refreshing</span>`;
-    }
-
-    function chatRenderSoundBtn() {
-      const el = document.getElementById('chat-sound-btn');
-      if (el) el.textContent = chat.sound ? '🔔 Sound on' : '🔕 Sound off';
-    }
-
-    function chatRenderChannels() {
-      const me = getCurrentUser();
-      if (!me) return;
-      const chans = chatChannelsFor(me);
-      const side = document.getElementById('chat-channels');
-      const tabs = document.getElementById('chat-mobile-tabs');
-      const btn = (c, mobile) => {
-        const active = chat.active === c.id;
-        const n = chat.unread[c.id] || 0;
-        return `<button data-ca="channel" data-id="${c.id}" class="${mobile ? 'shrink-0 px-3 py-2' : 'w-full px-3 py-2'} flex items-center gap-2 rounded-lg text-xs font-medium border transition ${active ? 'bg-orange-500/15 border-orange-500/40 text-white' : 'border-transparent text-slate-400 hover:text-white hover:bg-slate-900'}">
-          <i data-lucide="${c.icon}" class="w-3.5 h-3.5 shrink-0 ${active ? 'text-orange-400' : ''}"></i>
-          <span class="flex-1 text-left truncate">${escapeHtml(c.label)}</span>
-          ${n ? `<span class="min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">${n > 99 ? '99+' : n}</span>` : ''}
-        </button>`;
-      };
-      if (side) side.innerHTML = chans.map(c => btn(c, false)).join('');
-      if (tabs) tabs.innerHTML = chans.map(c => btn(c, true)).join('');
-      if (side || tabs) lucide.createIcons();
-    }
-
-    function chatRenderHead() {
-      const el = document.getElementById('chat-head');
-      if (!el) return;
-      const c = CHAT_CHANNELS.find(x => x.id === chat.active);
-      if (!c) return;
-      const members = chatMembers(c.id);
-      const online = members.filter(u => chatIsOnline(u.id)).length;
-      el.innerHTML = `
-        <div class="font-display text-sm font-bold text-white truncate"># ${escapeHtml(c.label)}</div>
-        <div class="text-[11px] text-slate-400 truncate">${escapeHtml(c.desc)} &bull; ${members.length} members &bull; <span class="text-emerald-400">${online} online</span></div>`;
-    }
-
-    function chatRenderMembers() {
-      const el = document.getElementById('chat-members');
-      if (!el) return;
-      const me = getCurrentUser();
-      el.innerHTML = chatMembers(chat.active).map(u => {
-        const on = chatIsOnline(u.id);
-        return `<div class="flex items-center gap-2 px-2 py-1.5 rounded-lg ${on ? '' : 'opacity-50'}">
-          <div class="relative shrink-0">
-            <div class="w-7 h-7 rounded-lg flex items-center justify-center text-white text-xs font-bold" style="background:hsl(${chatHue(u.id)} 60% 40%)">${escapeHtml(u.name.charAt(0).toUpperCase())}</div>
-            <span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#080d1a] ${on ? 'bg-emerald-500' : 'bg-slate-600'}"></span>
-          </div>
-          <div class="min-w-0">
-            <div class="text-xs text-white truncate">${escapeHtml(u.name)}${me && u.id === me.id ? ' <span class="text-slate-500">(you)</span>' : ''}</div>
-            <div class="text-[10px] text-slate-500 truncate">${escapeHtml(u.position)}</div>
-          </div>
-        </div>`;
-      }).join('');
-    }
-
-    function chatRenderPins() {
-      const el = document.getElementById('chat-pins');
-      const cnt = document.getElementById('chat-pin-count');
-      if (!el) return;
-      const me = getCurrentUser();
-      const pins = (chat.messages[chat.active] || []).filter(m => m.pinned && !m.deleted);
-      if (cnt) cnt.textContent = pins.length;
-      el.classList.toggle('hidden', !chat.pins);
-      if (!chat.pins) return;
-      el.innerHTML = pins.length === 0
-        ? `<div class="p-3 text-xs text-slate-400">No pinned messages in this channel.</div>`
-        : pins.map(m => `
-          <div class="flex items-start gap-2 px-4 py-2 border-b border-slate-800/60 last:border-0">
-            <i data-lucide="pin" class="w-3.5 h-3.5 text-orange-400 mt-0.5 shrink-0"></i>
-            <button data-ca="jump" data-id="${m.id}" class="flex-1 min-w-0 text-left">
-              <div class="text-[11px] font-semibold text-white">${escapeHtml(m.senderName)} <span class="text-slate-500 font-normal">${formatDateTime(new Date(m.ts).toISOString())}</span></div>
-              <div class="text-xs text-slate-300 truncate">${escapeHtml(chatSnippet(m))}</div>
-            </button>
-            ${me && chatCanPin(me) ? `<button data-ca="pin" data-id="${m.id}" class="text-[11px] text-slate-400 hover:text-red-400">Unpin</button>` : ''}
-          </div>`).join('');
-      lucide.createIcons();
-    }
-
-    function chatRenderTyping() {
-      const el = document.getElementById('chat-typing');
-      if (!el) return;
-      const names = Object.values(chat.typing[chat.active] || {}).map(x => x.name);
-      el.textContent = names.length === 0 ? '' : names.length === 1 ? `${names[0]} is typing…` : `${names.slice(0, 2).join(' and ')} are typing…`;
-    }
-
-    function chatRenderCtx() {
-      const el = document.getElementById('chat-ctx');
-      if (!el) return;
-      let html = '';
-      const bar = (icon, text, act) => `<div class="flex items-center gap-2 px-4 py-2 bg-slate-900/70 border-t border-slate-800/80 text-xs text-slate-300">
-        <i data-lucide="${icon}" class="w-3.5 h-3.5 text-orange-400 shrink-0"></i><span class="flex-1 truncate">${text}</span>
-        <button data-ca="${act}" class="text-slate-400 hover:text-white"><i data-lucide="x" class="w-4 h-4"></i></button></div>`;
-      if (chat.editing) html += bar('pencil', 'Editing message &mdash; press Esc to cancel', 'cancel-edit');
-      if (chat.replyTo) {
-        const m = (chat.messages[chat.active] || []).find(x => x.id === chat.replyTo);
-        html += bar('corner-up-left', `Replying to <strong class="text-white">${escapeHtml(m ? m.senderName : 'message')}</strong>: ${escapeHtml(m ? chatSnippet(m) : '')}`, 'cancel-reply');
-      }
-      if (chat.pendingFile) html += bar('paperclip', `${escapeHtml(chat.pendingFile.name)} <span class="text-slate-500">(${Math.max(1, Math.round(chat.pendingFile.size / 1024))} KB)</span>`, 'rm-file');
-      el.innerHTML = html;
-      if (html) lucide.createIcons();
-    }
-
-    function chatFormat(text) {
-      let s = escapeHtml(text);
-      s = s.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
-      s = s.replace(/`([^`\n]+)`/g, '<code class="px-1 py-0.5 rounded bg-slate-800 text-cyan-300 text-[12px]">$1</code>');
-      s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-      s = s.replace(/(^|[\s>])@([a-zA-Z0-9_]+)/g, (mt, pre, name) => {
-        const ok = name.toLowerCase() === 'all' || portalData.users.some(u => u.username.toLowerCase() === name.toLowerCase());
-        return ok ? `${pre}<span class="chat-mention">@${name}</span>` : mt;
-      });
-      return s.replace(/\n/g, '<br>');
-    }
-
-    function chatDateLabel(ts) {
-      const d = new Date(ts), today = new Date(), y = new Date();
-      y.setDate(today.getDate() - 1);
-      if (d.toDateString() === today.toDateString()) return 'Today';
-      if (d.toDateString() === y.toDateString()) return 'Yesterday';
-      return d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
-    }
-
-    function chatMsgHtml(m, grouped, me) {
-      const mine = m.senderId === me.id;
-      const time = new Date(m.ts).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-      const hue = chatHue(m.senderId || m.senderName);
-      const mentioned = !m.deleted && !mine && chatMentionsMe(m, me);
-      const avatar = grouped
-        ? `<div class="w-9 shrink-0 text-[10px] text-slate-600 opacity-0 group-hover:opacity-100 text-right pt-1">${time}</div>`
-        : `<div class="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center text-white font-bold text-sm" style="background:hsl(${hue} 60% 40%)">${escapeHtml((m.senderName || '?').charAt(0).toUpperCase())}</div>`;
-      const header = grouped ? '' : `
-        <div class="flex items-baseline gap-2 flex-wrap">
-          <span class="text-[13px] font-semibold" style="color:hsl(${hue} 70% 70%)">${escapeHtml(m.senderName)}</span>
-          ${m.senderPos ? `<span class="text-[10px] text-slate-500">${escapeHtml(m.senderPos)}</span>` : ''}
-          <span class="text-[10px] text-slate-600">${time}</span>
-          ${m.pinned ? `<span class="text-[10px] text-orange-400">&#128204; pinned</span>` : ''}
-        </div>`;
-      let reply = '';
-      if (m.replyTo && !m.deleted) {
-        const r = (chat.messages[m.channel] || []).find(x => x.id === m.replyTo);
-        reply = `<button data-ca="jump" data-id="${escapeHtml(m.replyTo)}" class="flex items-center gap-1.5 max-w-full mb-1 text-[11px] text-slate-400 hover:text-white">
-          <i data-lucide="corner-up-left" class="w-3 h-3 shrink-0"></i>
-          <span class="truncate">${r ? `<strong class="text-slate-300">${escapeHtml(r.senderName)}</strong> ${escapeHtml(chatSnippet(r))}` : 'Original message'}</span></button>`;
-      }
-      let body;
-      if (m.deleted) {
-        body = `<div class="text-[12px] italic text-slate-500">This message was deleted.</div>`;
-      } else {
-        body = (m.body ? `<div class="chat-body text-[13px] text-slate-200 break-words">${chatFormat(m.body)}${m.edited ? ' <span class="text-[10px] text-slate-500">(edited)</span>' : ''}</div>` : '');
-        if (m.attUrl) {
-          body += (m.attType || '').startsWith('image/')
-            ? `<a href="${escapeHtml(m.attUrl)}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(m.attUrl)}" alt="${escapeHtml(m.attName || 'image')}" loading="lazy" class="mt-2 max-h-64 max-w-full rounded-xl border border-slate-700"></a>`
-            : `<a href="${escapeHtml(m.attUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 mt-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-cyan-300 hover:border-cyan-500/50"><i data-lucide="file" class="w-4 h-4"></i>${escapeHtml(m.attName || 'Attachment')}</a>`;
-        }
-      }
-      let chips = '';
-      if (!m.deleted) {
-        const keys = Object.keys(m.reactions || {}).filter(k => (m.reactions[k] || []).length);
-        if (keys.length) {
-          chips = `<div class="flex flex-wrap gap-1.5 mt-1.5">${keys.map(k => {
-            const ids = m.reactions[k];
-            const names = ids.map(id => { const u = portalData.users.find(x => x.id === id); return u ? u.name : 'Someone'; }).join(', ');
-            const on = ids.includes(me.id);
-            return `<button data-ca="react" data-id="${m.id}" data-emoji="${k}" title="${escapeHtml(names)}" class="px-2 py-0.5 rounded-full border text-xs ${on ? 'bg-orange-500/20 border-orange-500/50 text-white' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-orange-500/40'}">${k} ${ids.length}</button>`;
-          }).join('')}</div>`;
-        }
-      }
-      const tb = 'p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800';
-      const toolbar = m.deleted ? '' : `
-        <div class="absolute -top-3 right-2 hidden group-hover:flex items-center gap-0.5 bg-[#0B1120] border border-slate-700 rounded-lg px-1 py-0.5 shadow-xl z-10">
-          ${CHAT_REACTIONS.map(e => `<button data-ca="react" data-id="${m.id}" data-emoji="${e}" class="px-1 py-0.5 rounded-md hover:bg-slate-800 text-sm leading-none">${e}</button>`).join('')}
-          <span class="w-px h-4 bg-slate-700 mx-0.5"></span>
-          <button data-ca="reply" data-id="${m.id}" title="Reply" class="${tb}"><i data-lucide="corner-up-left" class="w-3.5 h-3.5"></i></button>
-          ${chatCanPin(me) ? `<button data-ca="pin" data-id="${m.id}" title="${m.pinned ? 'Unpin' : 'Pin'}" class="${tb}"><i data-lucide="pin" class="w-3.5 h-3.5"></i></button>` : ''}
-          ${mine ? `<button data-ca="edit" data-id="${m.id}" title="Edit" class="${tb}"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button>` : ''}
-          ${(mine || isCEO(me)) ? `<button data-ca="delete" data-id="${m.id}" title="Delete" class="${tb} hover:!text-red-400"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>` : ''}
-        </div>`;
-      return `
-        <div data-mid="${escapeHtml(m.id)}" class="group relative flex gap-3 px-2 py-1 rounded-lg hover:bg-slate-900/60 ${grouped ? '' : 'mt-3'} ${mentioned ? 'bg-orange-500/5 border-l-2 border-orange-500' : ''}">
-          ${avatar}
-          <div class="min-w-0 flex-1">${header}${reply}${body}${chips}</div>
-          ${toolbar}
-        </div>`;
-    }
-
-    function chatRenderMsgs(opts) {
-      opts = opts || {};
-      const el = document.getElementById('chat-msgs');
-      const me = getCurrentUser();
-      if (!el || !me) return;
-      const chId = chat.active;
-      const prevH = el.scrollHeight, prevTop = el.scrollTop;
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-      let list = chat.messages[chId] || [];
-      const q = chat.search.trim().toLowerCase();
-      if (q) list = list.filter(m => !m.deleted && ((m.body || '').toLowerCase().includes(q) || (m.attName || '').toLowerCase().includes(q) || (m.senderName || '').toLowerCase().includes(q)));
-      let html = '';
-      if (chat.hasMore[chId] && !q) html += `<div class="text-center mb-2"><button data-ca="older" class="px-3 py-1.5 rounded-full bg-slate-900 border border-slate-700 text-[11px] text-slate-300 hover:border-orange-500/40">Load older messages</button></div>`;
-      if (!list.length) {
-        html += `<div class="h-full flex items-center justify-center text-center text-xs text-slate-500 py-16">${q ? 'No messages match your search.' : (chat.loaded[chId] || !supabase ? 'No messages yet. Say hello! 👋' : 'Loading…')}</div>`;
-      }
-      let prev = null;
-      list.forEach(m => {
-        const day = new Date(m.ts).toDateString();
-        const newDay = !prev || new Date(prev.ts).toDateString() !== day;
-        if (newDay) html += `<div class="flex items-center gap-3 my-4"><div class="flex-1 h-px bg-slate-800"></div><span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">${escapeHtml(chatDateLabel(m.ts))}</span><div class="flex-1 h-px bg-slate-800"></div></div>`;
-        const grouped = !newDay && !q && prev.senderId === m.senderId && (m.ts - prev.ts) < 5 * 60000 && !m.replyTo;
-        html += chatMsgHtml(m, grouped, me);
-        prev = m;
-      });
-      el.innerHTML = html;
-      lucide.createIcons();
-      if (opts.bottom || (opts.auto && nearBottom)) el.scrollTop = el.scrollHeight;
-      else if (opts.prepend) el.scrollTop = prevTop + (el.scrollHeight - prevH);
-      else el.scrollTop = prevTop;
-    }
-
-    function chatScrollBottom() {
-      const el = document.getElementById('chat-msgs');
-      if (el) el.scrollTop = el.scrollHeight;
-    }
-
-    // ---------- Actions ----------
-    async function chatDbUpdate(id, fields) {
-      if (!supabase) return { message: 'Supabase is not connected.' };
-      const { error } = await supabase.from('vv_chat_messages').update(fields).eq('id', id);
-      if (error) { showToast('Chat update failed: ' + error.message, 'error'); console.error(error); }
-      return error;
-    }
-    function chatFind(id) { return (chat.messages[chat.active] || []).find(x => x.id === id); }
-
-    async function chatSend() {
-      if (chat.sending) return;
-      const me = getCurrentUser();
-      const ta = document.getElementById('chat-input');
-      if (!me || !ta) return;
-      const text = ta.value.trim();
-      if (chat.editing) { return chatSaveEdit(text); }
-      if (!text && !chat.pendingFile) return;
-      if (text.length > CHAT_MAX_LEN) { showToast(`Message is too long (max ${CHAT_MAX_LEN}).`, 'error'); return; }
-      if (!supabase) { showToast('Chat needs a Supabase connection.', 'error'); return; }
-      chat.sending = true;
-      const sendBtn = document.getElementById('chat-send');
-      if (sendBtn) sendBtn.disabled = true;
-      let att = { url: null, name: null, type: null };
-      if (chat.pendingFile) {
-        const f = chat.pendingFile;
-        const path = 'chat/' + Date.now() + '_' + f.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const { error: upErr } = await supabase.storage.from(CHAT_BUCKET).upload(path, f, { contentType: f.type || undefined });
-        if (upErr) {
-          showToast('Upload failed: ' + upErr.message, 'error');
-          chat.sending = false; if (sendBtn) sendBtn.disabled = false;
-          return;
-        }
-        att = { url: supabase.storage.from(CHAT_BUCKET).getPublicUrl(path).data.publicUrl, name: f.name, type: f.type || '' };
-      }
-      const m = {
-        id: 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), channel: chat.active,
-        senderId: me.id, senderName: me.name, senderPos: me.position, body: text, replyTo: chat.replyTo,
-        attUrl: att.url, attName: att.name, attType: att.type, pinned: false, edited: false, deleted: false, reactions: {}, ts: Date.now()
-      };
-      chatUpsertNorm(m.channel, [m]);
-      const savedReply = chat.replyTo, savedFile = chat.pendingFile;
-      chat.replyTo = null; chat.pendingFile = null; chat.drafts[m.channel] = '';
-      ta.value = ''; ta.style.height = 'auto';
-      chatRenderCtx(); chatRenderMsgs({ bottom: true });
-      chatMarkRead(m.channel);
-      const { error } = await supabase.from('vv_chat_messages').insert(chatToRow(m));
-      if (error) {
-        chat.messages[m.channel] = chat.messages[m.channel].filter(x => x.id !== m.id);
-        chat.replyTo = savedReply; chat.pendingFile = savedFile;
-        ta.value = text;
-        chatRenderMsgs({ auto: true }); chatRenderCtx();
-        showToast('Message failed to send: ' + error.message, 'error');
-        chatHandleError(error);
-      }
-      chat.sending = false;
-      if (sendBtn) sendBtn.disabled = false;
-      ta.focus();
-    }
-
-    async function chatSaveEdit(text) {
-      const m = chatFind(chat.editing);
-      const ta = document.getElementById('chat-input');
-      if (!m) { chat.editing = null; chatRenderCtx(); return; }
-      if (!text) { showToast('A message cannot be empty. Use delete instead.', 'warning'); return; }
-      const old = { body: m.body, edited: m.edited };
-      m.body = text; m.edited = true;
-      chat.editing = null; chat.drafts[chat.active] = '';
-      if (ta) { ta.value = ''; ta.style.height = 'auto'; }
-      chatRenderCtx(); chatRenderMsgs({});
-      const err = await chatDbUpdate(m.id, { body: text, edited: true });
-      if (err) { m.body = old.body; m.edited = old.edited; chatRenderMsgs({}); }
-    }
-
-    async function chatReact(id, emoji) {
-      const me = getCurrentUser();
-      const m = chatFind(id);
-      if (!m || !me) return;
-      const old = m.reactions || {};
-      const next = JSON.parse(JSON.stringify(old));
-      const arr = next[emoji] || [];
-      const i = arr.indexOf(me.id);
-      if (i >= 0) arr.splice(i, 1); else arr.push(me.id);
-      if (arr.length) next[emoji] = arr; else delete next[emoji];
-      m.reactions = next;
-      chatRenderMsgs({});
-      const err = await chatDbUpdate(id, { reactions: next });
-      if (err) { m.reactions = old; chatRenderMsgs({}); }
-    }
-
-    async function chatDelete(id) {
-      const m = chatFind(id);
-      if (!m || !confirm('Delete this message for everyone?')) return;
-      const old = { ...m };
-      m.deleted = true; m.body = ''; m.attUrl = null; m.attName = null; m.attType = null; m.pinned = false;
-      chatRenderMsgs({}); chatRenderPins();
-      const err = await chatDbUpdate(id, { deleted: true, body: '', attachment_url: null, attachment_name: null, attachment_type: null, pinned: false });
-      if (err) { Object.assign(m, old); chatRenderMsgs({}); chatRenderPins(); }
-    }
-
-    async function chatTogglePin(id) {
-      const me = getCurrentUser();
-      const m = chatFind(id);
-      if (!m || !me || !chatCanPin(me)) return;
-      m.pinned = !m.pinned;
-      chatRenderMsgs({}); chatRenderPins();
-      const err = await chatDbUpdate(id, { pinned: m.pinned });
-      if (err) { m.pinned = !m.pinned; chatRenderMsgs({}); chatRenderPins(); }
-    }
-
-    function chatSwitch(id) {
-      const me = getCurrentUser();
-      if (!me || !chatCanSee(me, id) || id === chat.active) return;
-      const ta = document.getElementById('chat-input');
-      if (ta) chat.drafts[chat.active] = ta.value;
-      chat.active = id; chat.replyTo = null; chat.editing = null; chat.pendingFile = null; chat.search = ''; chat.mention = null;
-      const s = document.getElementById('chat-search'); if (s) s.value = '';
-      chatRenderAll();
-      chatRestoreDraft();
-      if (!chat.loaded[id]) chatLoadChannel(id).then(() => { chatRecalcUnread(); if (chat.active === id) { chatRenderMsgs({ bottom: true }); chatRenderPins(); chatMarkRead(id); } });
-      else chatMarkRead(id);
-      if (ta) ta.focus();
-    }
-
-    function chatRestoreDraft() {
-      const ta = document.getElementById('chat-input');
-      const c = CHAT_CHANNELS.find(x => x.id === chat.active);
-      if (!ta || !c) return;
-      ta.value = chat.drafts[chat.active] || '';
-      ta.placeholder = `Message #${c.label.toLowerCase()}…`;
-      ta.style.height = 'auto';
-      if (ta.value) ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
-      chatRenderCount();
-    }
-    function chatRenderCount() {
-      const ta = document.getElementById('chat-input'), el = document.getElementById('chat-count');
-      if (!ta || !el) return;
-      el.textContent = ta.value.length > CHAT_MAX_LEN * 0.75 ? `${ta.value.length}/${CHAT_MAX_LEN}` : '';
-    }
-
-    function chatHideMention() {
-      chat.mention = null;
-      const el = document.getElementById('chat-mention');
-      if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
-    }
-    function chatRenderMention() {
-      const el = document.getElementById('chat-mention');
-      if (!el) return;
-      if (!chat.mention) { chatHideMention(); return; }
-      el.classList.remove('hidden');
-      el.innerHTML = chat.mention.items.map((it, i) => `
-        <button data-ca="mention-pick" data-i="${i}" class="w-full text-left px-3 py-2 flex items-center gap-2 ${i === chat.mention.index ? 'bg-orange-500/15' : 'hover:bg-slate-800'}">
-          <span class="text-orange-400 text-xs font-semibold">@${escapeHtml(it.username)}</span>
-          <span class="text-[11px] text-slate-400 truncate">${escapeHtml(it.name)} &middot; ${escapeHtml(it.position)}</span>
-        </button>`).join('');
-    }
-    function chatCheckMention(ta) {
-      const pos = ta.selectionStart;
-      const m = ta.value.slice(0, pos).match(/(^|\s)@([a-zA-Z0-9_]*)$/);
-      if (!m) { chatHideMention(); return; }
-      const q = m[2].toLowerCase();
-      let items = [{ username: 'all', name: 'Everyone', position: 'notify the whole channel' }]
-        .concat(chatMembers(chat.active).filter(u => u.id !== chat.userId).map(u => ({ username: u.username, name: u.name, position: u.position })));
-      items = items.filter(i => i.username.toLowerCase().startsWith(q) || i.name.toLowerCase().startsWith(q)).slice(0, 6);
-      if (!items.length) { chatHideMention(); return; }
-      chat.mention = { items, index: 0, start: pos - m[2].length - 1, end: pos };
-      chatRenderMention();
-    }
-    function chatPickMention(i) {
-      const ta = document.getElementById('chat-input');
-      if (!ta || !chat.mention || !chat.mention.items[i]) return;
-      const { start, end } = chat.mention;
-      const ins = '@' + chat.mention.items[i].username + ' ';
-      ta.value = ta.value.slice(0, start) + ins + ta.value.slice(end);
-      const caret = start + ins.length;
-      ta.setSelectionRange(caret, caret);
-      chat.drafts[chat.active] = ta.value;
-      chatHideMention();
-      ta.focus();
-    }
-
-    function chatSetFile(file) {
-      if (!file) return;
-      if (file.size > CHAT_MAX_FILE) { showToast('File is too large (max 3 MB).', 'error'); return; }
-      chat.pendingFile = file;
-      chatRenderCtx();
-      const ta = document.getElementById('chat-input'); if (ta) ta.focus();
-    }
-
-    function chatJump(id) {
-      const el = document.querySelector(`#chat-msgs [data-mid="${CSS.escape(id)}"]`);
-      if (!el) { showToast('Load older messages to see the original.', 'info'); return; }
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      el.classList.add('chat-flash');
-      setTimeout(() => el.classList.remove('chat-flash'), 1400);
-    }
-
-    async function chatOnClick(e) {
-      const emojiPanel = document.getElementById('chat-emoji');
-      if (emojiPanel && !e.target.closest('#chat-emoji') && !e.target.closest('[data-ca="emoji"]')) emojiPanel.classList.add('hidden');
-      const t = e.target.closest('[data-ca]');
-      if (!t) return;
-      const id = t.dataset.id;
-      const ta = document.getElementById('chat-input');
-      switch (t.dataset.ca) {
-        case 'channel': chatSwitch(id); break;
-        case 'send': chatSend(); break;
-        case 'attach': document.getElementById('chat-file').click(); break;
-        case 'emoji':
-          if (emojiPanel) {
-            emojiPanel.innerHTML = CHAT_EMOJIS.map(x => `<button data-ca="emoji-pick" data-emoji="${x}" class="p-1.5 rounded-lg hover:bg-slate-800 text-lg leading-none">${x}</button>`).join('');
-            emojiPanel.classList.toggle('hidden');
-          }
-          break;
-        case 'emoji-pick':
-          if (ta) { const p = ta.selectionStart; ta.value = ta.value.slice(0, p) + t.dataset.emoji + ta.value.slice(ta.selectionEnd); ta.setSelectionRange(p + t.dataset.emoji.length, p + t.dataset.emoji.length); chat.drafts[chat.active] = ta.value; ta.focus(); }
-          break;
-        case 'react': chatReact(id, t.dataset.emoji); break;
-        case 'reply': chat.replyTo = id; chat.editing = null; chatRenderCtx(); if (ta) ta.focus(); break;
-        case 'cancel-reply': chat.replyTo = null; chatRenderCtx(); break;
-        case 'edit': {
-          const m = chatFind(id);
-          if (m && ta) { chat.editing = id; chat.replyTo = null; ta.value = m.body; ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; chatRenderCtx(); ta.focus(); }
-          break;
-        }
-        case 'cancel-edit': chat.editing = null; if (ta) { ta.value = chat.drafts[chat.active] || ''; } chatRenderCtx(); break;
-        case 'rm-file': chat.pendingFile = null; chatRenderCtx(); break;
-        case 'delete': chatDelete(id); break;
-        case 'pin': chatTogglePin(id); break;
-        case 'pins': chat.pins = !chat.pins; chatRenderPins(); break;
-        case 'jump': chatJump(id); break;
-        case 'older': {
-          t.textContent = 'Loading…';
-          await chatLoadChannel(chat.active, true);
-          chatRenderMsgs({ prepend: true });
-          break;
-        }
-        case 'mention-pick': chatPickMention(parseInt(t.dataset.i, 10)); break;
-        case 'sound':
-          chat.sound = !chat.sound;
-          try { localStorage.setItem('vv_chat_sound', chat.sound ? 'on' : 'off'); } catch (er) {}
-          chatRenderSoundBtn();
-          if (chat.sound) chatBeep();
-          break;
-      }
-    }
-
-    function chatMount() {
-      const wrap = document.getElementById('chat-wrap');
-      const me = getCurrentUser();
-      if (!wrap || !me) return;
-      const chans = chatChannelsFor(me);
-      if (!chans.some(c => c.id === chat.active)) chat.active = chans[0] ? chans[0].id : 'general';
-      chatRenderAll();
-      chatRestoreDraft();
-      wrap.addEventListener('click', chatOnClick);
-      const ta = document.getElementById('chat-input');
-      ta.addEventListener('input', () => {
-        chat.drafts[chat.active] = ta.value;
-        ta.style.height = 'auto';
-        ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
-        chatRenderCount();
-        chatCheckMention(ta);
-        if (ta.value && Date.now() - chat.lastTypingSent > 2000 && chat.rt && chat.rtOk) {
-          chat.lastTypingSent = Date.now();
-          try { chat.rt.send({ type: 'broadcast', event: 'typing', payload: { userId: me.id, name: me.name, channel: chat.active } }); } catch (er) {}
-        }
-      });
-      ta.addEventListener('keydown', (e) => {
-        if (chat.mention) {
-          if (e.key === 'ArrowDown') { e.preventDefault(); chat.mention.index = (chat.mention.index + 1) % chat.mention.items.length; chatRenderMention(); return; }
-          if (e.key === 'ArrowUp') { e.preventDefault(); chat.mention.index = (chat.mention.index - 1 + chat.mention.items.length) % chat.mention.items.length; chatRenderMention(); return; }
-          if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chatPickMention(chat.mention.index); return; }
-          if (e.key === 'Escape') { e.preventDefault(); chatHideMention(); return; }
-        }
-        if (e.key === 'Escape') {
-          if (chat.editing) { chat.editing = null; ta.value = chat.drafts[chat.active] || ''; chatRenderCtx(); }
-          else if (chat.replyTo) { chat.replyTo = null; chatRenderCtx(); }
-          return;
-        }
-        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); chatSend(); }
-      });
-      ta.addEventListener('paste', (e) => {
-        const items = (e.clipboardData && e.clipboardData.items) || [];
-        for (const it of items) {
-          if (it.kind === 'file' && it.type.startsWith('image/')) {
-            const f = it.getAsFile();
-            if (f) { e.preventDefault(); chatSetFile(new File([f], 'pasted_' + Date.now() + '.png', { type: f.type })); return; }
-          }
-        }
-      });
-      document.getElementById('chat-file').addEventListener('change', (e) => { chatSetFile(e.target.files[0]); e.target.value = ''; });
-      document.getElementById('chat-search').addEventListener('input', (e) => { chat.search = e.target.value; chatRenderMsgs({}); });
-      if (chat.loaded[chat.active] || !supabase) { chatScrollBottom(); chatMarkRead(chat.active); }
-      else { chatLoadChannel(chat.active).then(() => { if (document.getElementById('chat-root')) { chatRecalcUnread(); chatRenderMsgs({ bottom: true }); chatRenderPins(); chatMarkRead(chat.active); } }); }
-      if (window.innerWidth >= 768) ta.focus();
-    }
-
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && chat.started && document.getElementById('chat-root')) chatMarkRead(chat.active);
-    });
 
     // Keep all open tabs in sync: log in / out in one tab and the others follow
     window.addEventListener('storage', (e) => {
