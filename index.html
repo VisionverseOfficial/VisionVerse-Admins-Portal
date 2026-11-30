@@ -2697,9 +2697,18 @@
         renderApp();
       });
 
+      // Show/hide the password WITHOUT redrawing the page, so the typed username and password are kept
       document.getElementById('toggle-login-pass')?.addEventListener('click', () => {
-        uiState.showPassword = !uiState.showPassword;
-        renderApp();
+        const input = document.getElementById('login-password');
+        if (!input) return;
+        uiState.showPassword = input.type === 'password';
+        input.type = uiState.showPassword ? 'text' : 'password';
+        const btn = document.getElementById('toggle-login-pass');
+        btn.innerHTML = `<i data-lucide="${uiState.showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>`;
+        lucide.createIcons();
+        input.focus();
+        const end = input.value.length;
+        try { input.setSelectionRange(end, end); } catch (er) {}
       });
       document.getElementById('open-forgot-btn')?.addEventListener('click', () => {
         uiState.modal = 'forgotPassword';
